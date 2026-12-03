@@ -40,6 +40,14 @@ fn main() {
                 }
                 return;
             }
+            // --extract DISC_PATH OUT: copy one file out of the disc image (research).
+            "--extract" => {
+                let (want, out) = (args.next().expect("PATH"), args.next().expect("OUT"));
+                let mut d = disc::Disc::open(disc::find_image(".").unwrap()).unwrap();
+                let f = d.files.iter().find(|f| f.path.eq_ignore_ascii_case(&want)).expect("no such file").clone();
+                std::fs::write(out, d.read_vec(f.offset as u64, f.size as usize).unwrap()).unwrap();
+                return;
+            }
             "--rumble-test" => {
                 // Pulse the controller's motors through the same code path the game uses.
                 let base = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf())).unwrap_or_default();
@@ -265,6 +273,26 @@ fn main() {
             let head = lines.next().unwrap_or("").trim().to_string();
             if head == "quit" {
                 break;
+            }
+            // "save FILE" / "load FILE": save states in serve mode.
+            if let Some(f) = head.strip_prefix("save ") {
+                std::fs::write(f.trim(), write_state_file(&mut sys, n as u32)).expect("save");
+                let _ = std::fs::write("dumps/done.txt", n.to_string());
+                continue;
+            }
+            if let Some(f) = head.strip_prefix("load ") {
+                match std::fs::read(f.trim()).map_err(|e| e.to_string()).and_then(|d| read_state_file(&mut sys, &d)) {
+                    Ok(at) => n = at as u64,
+                    Err(e) => eprintln!("load failed: {e}"),
+                }
+                let _ = std::fs::write("dumps/done.txt", n.to_string());
+                continue;
+            }
+            // "gba <mask>": research - which ports answer as a Game Boy Advance.
+            if let Some(m) = head.strip_prefix("gba ") {
+                hw::si::FAKE_GBA.store(m.trim().parse().unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+                let _ = std::fs::write("dumps/done.txt", n.to_string());
+                continue;
             }
             let mut it = head.split_whitespace();
             let count: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(60);

@@ -38,12 +38,20 @@ fn log_rumble() -> bool {
     *ON.get_or_init(|| std::env::var_os("FSA_LOG_RUMBLE").is_some())
 }
 
-/// FSA_FAKE_GBA="1,2": ports (0-based) that answer as a Game Boy Advance (research only).
+/// Ports (bit per port) that answer as a Game Boy Advance (research only). Starts from
+/// FSA_FAKE_GBA="1,2" (0-based ports); serve mode can change it.
+pub static FAKE_GBA: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0xFF);
+fn gba_stat() -> u8 {
+    static S: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("FSA_GBA_STAT").ok().and_then(|v| u8::from_str_radix(&v, 16).ok()).unwrap_or(0))
+}
 fn fake_gba(ch: usize) -> bool {
-    static P: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    let m = *P.get_or_init(|| {
-        std::env::var("FSA_FAKE_GBA").map(|v| v.split(',').filter_map(|x| x.trim().parse::<u8>().ok()).fold(0, |m, p| m | 1 << p)).unwrap_or(0)
-    });
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut m = FAKE_GBA.load(Relaxed);
+    if m == 0xFF {
+        m = std::env::var("FSA_FAKE_GBA").map(|v| v.split(',').filter_map(|x| x.trim().parse::<u8>().ok()).fold(0, |m, p| m | 1 << p)).unwrap_or(0);
+        FAKE_GBA.store(m, Relaxed);
+    }
     m & (1 << ch) != 0
 }
 
@@ -83,7 +91,7 @@ impl Si {
             if !en {
                 continue;
             }
-            if pads[ch].connected {
+            if pads[ch].connected && !fake_gba(ch) {
                 self.inbuf[ch] = pad_words(&pads[ch]);
                 self.sr &= !norep_bit(ch);
             } else {
@@ -170,13 +178,13 @@ impl Si {
         let reply: Option<Vec<u8>> = if fake_gba(ch) {
             // Research: answer as a Game Boy Advance (JOY BUS) and log what the game sends.
             let r = match cmd {
-                0x00 | 0xFF => vec![0x00, 0x04, 0x00],
+                0x00 | 0xFF => vec![0x00, 0x04, gba_stat()],
                 0x14 => vec![0, 0, 0, 0, 0x00],
                 0x15 => vec![0x00],
                 _ => vec![0x00],
             };
             if log_si() || true {
-                eprintln!("[gba{ch}] cmd {:02X} out {:02X?}", cmd, &self.buf[..out_len.min(8)]);
+                eprintln!("[gba{ch}] cmd {:02X} out {:02X?} pc {:08X} lr {:08X}", cmd, &self.buf[..out_len.min(8)], c.pc, c.lr);
             }
             Some(r)
         } else if !p.connected {
