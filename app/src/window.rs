@@ -69,6 +69,8 @@ pub struct App {
     nav_script: Vec<(u64, crate::input::Nav)>,
     draws: u64,
     ui_shot: u64,
+    /// Offline: a change of players waiting for the game's menus.
+    pending_mask: Option<u8>,
     /// Where config.toml and the netplay key live.
     base: std::path::PathBuf,
 }
@@ -122,6 +124,7 @@ impl App {
             my_ports: (0..4).collect(),
             nav_script: std::env::var("FSA_NAV").map(|v| parse_nav(&v)).unwrap_or_default(),
             draws: 0,
+            pending_mask: None,
             ui_shot: std::env::var("FSA_UI_SHOT").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             base,
             sys,
@@ -286,6 +289,12 @@ impl App {
             }
             self.net = Some(n);
         } else if !self.menu.open {
+            if let Some(m) = self.pending_mask {
+                if crate::net::in_menus(&self.sys) {
+                    self.sys.hw().si.gba_mask = m;
+                    self.pending_mask = None;
+                }
+            }
             let scripted = self.script.last().map(|f| self.fields <= f).unwrap_or(false);
             let pads = &mut self.sys.hw().pads;
             for k in 0..4 {
@@ -305,6 +314,10 @@ impl App {
         } else if ran > 0 {
             self.stalled_since = None;
         }
+        let bottom = match &self.net {
+            Some(n) => n.waiting_note(&mut self.sys),
+            None => self.pending_mask.map(|_| "The new number of players starts at the title screen: save, then quit to the title.".to_string()),
+        };
         let Some(r) = self.renderer.clone() else { return };
         let t_end = Instant::now();
         self.prof[1] += t_end.elapsed().as_secs_f64();
@@ -372,7 +385,7 @@ impl App {
         let mut drew = self.menu.open;
         self.menu.draw(&mut self.canvas, &info);
         if !self.menu.open {
-            drew |= draw_hud(&mut self.canvas, self.net.as_mut(), self.stalled_since, self.started);
+            drew |= draw_hud(&mut self.canvas, self.net.as_mut(), self.stalled_since, self.started, bottom.as_deref());
         }
         // FSA_UI_SHOT=N: save the overlay every N draws while it shows (UI tests).
         if drew && self.ui_shot > 0 && self.draws % self.ui_shot == 0 {
@@ -516,7 +529,13 @@ impl App {
                 self.input.set_local_players(k);
                 self.cfg.set("players.local", &k.to_string());
                 if std::env::var_os("FSA_FAKE_GBA").is_none() {
-                    self.sys.hw().si.gba_mask = gba_mask(k);
+                    let m = gba_mask(k);
+                    if crate::net::in_menus(&self.sys) {
+                        self.sys.hw().si.gba_mask = m;
+                        self.pending_mask = None;
+                    } else {
+                        self.pending_mask = (m != self.sys.hw().si.gba_mask).then_some(m);
+                    }
                 }
             }
             Action::Fullscreen => self.toggle_fullscreen(),
@@ -653,11 +672,18 @@ fn online_info(n: &Net) -> OnlineInfo {
 
 /// Messages over the game: who joined or left, waiting for the network, the menu hint.
 /// Returns whether anything was drawn.
-fn draw_hud(c: &mut Canvas, net: Option<&mut Net>, stalled: Option<Instant>, started: Instant) -> bool {
+fn draw_hud(c: &mut Canvas, net: Option<&mut Net>, stalled: Option<Instant>, started: Instant, bottom: Option<&str>) -> bool {
     use crate::ui::{DIM, GOLD, WHITE};
     let mut drew = false;
     let now = Instant::now();
     let w = c.w as i32;
+    if let Some(t) = bottom {
+        let tw = Canvas::text_width(t, 1);
+        let y = c.h as i32 - 22;
+        c.panel(w / 2 - tw / 2 - 8, y - 4, tw + 16, 16, 0xC0_10_14_20, 0xC0_50_60_80);
+        c.text_centered(w / 2, y, t, 1, GOLD);
+        drew = true;
+    }
     if started.elapsed() < Duration::from_secs(8) {
         let t = "Menu: View / Back button or Esc";
         let tw = Canvas::text_width(t, 1);

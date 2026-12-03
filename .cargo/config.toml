@@ -1,3 +1,9 @@
-# Built for the machine it runs on: gives hardware FMA (needed for exact fmadd semantics at speed).
+# x86-64-v3 (AVX2 + FMA, 2013+ CPUs): hardware FMA for exact fmadd at speed, and one build every
+# player can run (netplay needs everyone on the identical program).
 [build]
-rustflags = ["-C", "target-cpu=native"]
+rustflags = ["-C", "target-cpu=x86-64-v3"]
+
+# Windows: link the C runtime in, so the program runs without installing the VC++ redistributable.
+# (A [target] rustflags replaces [build] rustflags, so the CPU target is repeated.)
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "target-feature=+crt-static"]

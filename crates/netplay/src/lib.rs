@@ -124,7 +124,10 @@ enum Role {
         peers: HashMap<PeerId, Peer>,
         records: BTreeMap<Frame, Record>,
         pending_events: Vec<Event>,
+        /// The GBA ports the machines have (at the start: the host's players', as the app set up).
         mask: u8,
+        /// Whether the game can take a change of players now (the app says; e.g. only in menus).
+        players_open: bool,
         my_hashes: BTreeMap<Frame, u64>,
         /// When the host started waiting for the current frame.
         stall_since: Option<u64>,
@@ -194,8 +197,9 @@ impl Session {
                 inputs: Default::default(),
                 peers: HashMap::new(),
                 records: BTreeMap::new(),
-                pending_events: vec![Event::GbaMask(mask)],
+                pending_events: Vec::new(),
                 mask,
+                players_open: true,
                 my_hashes: BTreeMap::new(),
                 stall_since: None,
             },
@@ -419,7 +423,7 @@ impl Session {
 
     fn host_msg(&mut self, p: PeerId, m: Msg) {
         let frame = self.frame;
-        let Role::Host { owner, names, slot_start, inputs, peers, pending_events, mask, my_hashes, .. } = &mut self.role else { return };
+        let Role::Host { owner, names, slot_start, inputs, peers, my_hashes, .. } = &mut self.role else { return };
         match m {
             Msg::Hello { proto, fingerprint, name, local } => {
                 let reject = if proto != wire::PROTOCOL {
@@ -460,11 +464,6 @@ impl Session {
                 peer.name = name.clone();
                 peer.slots = slots.clone();
                 peer.needs_state = true;
-                let m2 = mask_of(owner);
-                if m2 != *mask {
-                    *mask = m2;
-                    pending_events.push(Event::GbaMask(m2));
-                }
                 self.events.push(SessionEvent::Joined { name, slots });
                 self.events.push(SessionEvent::SaveState { frame });
             }
@@ -600,14 +599,37 @@ impl Session {
         }
     }
 
+    /// Host: whether the game can take a change of players now (the game's menus can; the middle of
+    /// a level can't). Players who joined wait until it can. Decided on the host's machine, so every
+    /// PC gets the change on the same frame.
+    pub fn set_players_open(&mut self, open: bool) {
+        if let Role::Host { players_open, .. } = &mut self.role {
+            *players_open = open;
+        }
+    }
+
+    /// Host: someone joined but the game can't take them yet.
+    pub fn players_waiting(&self) -> bool {
+        match &self.role {
+            Role::Host { owner, mask, .. } => mask_of(owner) != *mask,
+            Role::Client { .. } => false,
+        }
+    }
+
     /// The record for the current frame if it is ready; the caller runs the frame with it.
     pub fn next_frame(&mut self) -> Option<Record> {
         let frame = self.frame;
         let neutral = self.cfg.neutral;
         let now = self.now;
         let rec = match &mut self.role {
-            Role::Host { owner, slot_start, inputs, records, pending_events, stall_since, .. } => {
+            Role::Host { owner, slot_start, inputs, records, pending_events, stall_since, mask, players_open, .. } => {
                 let mut r = Record { pads: [neutral; 4], events: Vec::new() };
+                // A change of players (GBA ports) only when the game can take it.
+                let m2 = mask_of(owner);
+                if *players_open && m2 != *mask {
+                    *mask = m2;
+                    pending_events.push(Event::GbaMask(m2));
+                }
                 for s in 0..4 {
                     let needed = matches!(owner[s], Owner::Host | Owner::Peer(_)) && frame >= slot_start[s];
                     if needed {

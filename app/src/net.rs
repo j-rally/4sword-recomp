@@ -50,6 +50,16 @@ pub fn fingerprint(sys: &rt::System) -> u64 {
     h
 }
 
+/// The game's mode word: 3 from boot through the title and its menus (up to choosing the number
+/// of players), 2 in the adventure. Plugging GBAs in or out mid-adventure makes the game drop
+/// back to the title ("The Controller in Socket 1 was removed"), so players change only in menus.
+const GAME_MODE: usize = 0x0049_8B78;
+
+pub fn in_menus(sys: &rt::System) -> bool {
+    let r = &sys.cpu.ram[GAME_MODE..GAME_MODE + 4];
+    u32::from_be_bytes(r.try_into().unwrap()) == 3
+}
+
 /// Messages for the screen ("Red joined", ...).
 pub struct Toast {
     pub text: String,
@@ -97,6 +107,7 @@ impl Net {
     /// `local` are this PC's controllers in player order.
     pub fn step(&mut self, sys: &mut rt::System, local: &[PadState]) -> Option<Record> {
         self.session.update(self.t0.elapsed().as_millis() as u64);
+        self.session.set_players_open(in_menus(sys));
         for e in self.session.take_events() {
             match e {
                 SessionEvent::SaveState { .. } => {
@@ -145,6 +156,20 @@ impl Net {
             self.session.report_hash(f, h);
         }
         self.session.next_frame()
+    }
+
+    /// A line for the bottom of the screen while new players wait for the title screen.
+    pub fn waiting_note(&self, sys: &mut rt::System) -> Option<String> {
+        if !self.session.running() || self.ended.is_some() {
+            return None;
+        }
+        if self.session.is_host() {
+            self.session.players_waiting().then(|| "New players get their Link at the title screen: save, then quit to the title.".to_string())
+        } else {
+            let mask = sys.hw().si.gba_mask;
+            let mine = self.session.slots().iter().any(|&s| mask & 1 << s != 0);
+            (!mine).then(|| "You're watching: you get your own Link when the host goes back to the title screen.".to_string())
+        }
     }
 
     /// Apply a record to the machine before running its field.

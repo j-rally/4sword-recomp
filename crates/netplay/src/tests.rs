@@ -281,3 +281,22 @@ fn a_session_can_start_at_frame_zero() {
     sim.run(3_000);
     assert!(sim.agree(0, 1, 0) > 100, "client ran {} frames", sim.peers[1].toy.log.len());
 }
+
+#[test]
+fn new_players_wait_until_the_game_can_take_them() {
+    let mut sim = Sim::new(11, 25, 5, 0.01);
+    // Mid-level: the host's game can't take a change of players.
+    sim.peers[0].s.set_players_open(false);
+    sim.join("Red", 1, 7);
+    sim.run(4_000);
+    // Red plays along (watching) but no GBA was plugged in anywhere.
+    assert!(sim.agree(0, 1, 0) > 100);
+    assert!(sim.peers.iter().all(|p| p.toy.mask == 0), "{:?}", sim.peers.iter().map(|p| p.toy.mask).collect::<Vec<_>>());
+    assert!(sim.peers[0].s.players_waiting());
+    // Back at the title screen: both PCs get the change on the same frame.
+    sim.peers[0].s.set_players_open(true);
+    sim.run(2_000);
+    assert!(sim.peers.iter().all(|p| p.toy.mask == 0b11));
+    assert!(!sim.peers[0].s.players_waiting());
+    assert!(sim.agree(0, 1, 0) > 100);
+}

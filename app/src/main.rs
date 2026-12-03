@@ -5,6 +5,7 @@ mod hprof;
 mod config;
 mod input;
 mod net;
+mod setup;
 mod ui;
 mod window;
 
@@ -90,13 +91,25 @@ fn main() {
         }
     }
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|p| p.to_path_buf()));
-    let disc_path = disc_path
-        .or_else(|| disc::find_image("."))
-        .or_else(|| exe_dir.as_ref().and_then(disc::find_image))
-        .expect("Put the Four Swords Adventures disc image next to the program (or pass its path).");
-
-    let mut sys = rt::System::boot(&disc_path).expect("boot");
     let base = exe_dir.clone().unwrap_or_else(|| PathBuf::from("."));
+    let mut cfg = config::Config::load(&base.join("config.toml"));
+    let disc_path = if headless_fields.is_some() {
+        disc_path.or_else(|| disc::find_image(".")).or_else(|| exe_dir.as_ref().and_then(disc::find_image)).expect("Put the Four Swords Adventures disc image next to the program (or pass its path).")
+    } else {
+        setup::install_panic_hook(base.clone());
+        match setup::find_disc(disc_path, &mut cfg, &base) {
+            Some(p) => p,
+            None => return,
+        }
+    };
+
+    let mut sys = match rt::System::boot(&disc_path) {
+        Ok(s) => s,
+        Err(e) => {
+            setup::message("Four Swords Adventures", &format!("Couldn't start the game from {}: {e}", disc_path.display()), true);
+            return;
+        }
+    };
     // FSA_CARD overrides the memory card file (automated tests use a scratch card).
     let card = std::env::var_os("FSA_CARD").map(std::path::PathBuf::from).unwrap_or_else(|| base.join("saves").join("MemoryCardA.raw"));
     sys.hw().exi.card_a = Some(hw::exi::card::MemCard::open(card));
@@ -113,7 +126,6 @@ fn main() {
                 sys.hw().io.audio.clear();
             }
         }
-        let cfg = config::Config::load(&base.join("config.toml"));
         window::run(sys, cfg, base.clone());
         return;
     }
@@ -593,7 +605,16 @@ fn headless_net(sys: &mut rt::System, renderer: &std::rc::Rc<std::cell::RefCell<
         renderer.borrow_mut().end_field(ram, xfb, w, h);
         sys.hw().io.audio.clear();
     }
-    eprintln!("netplay: stopped at frame {} after {:.1} s, ping {} ms, delay {}", n.session.frame(), t0.elapsed().as_secs_f64(), n.session.ping(), n.session.delay());
+    let gbas = sys.hw().si.gba_mask;
+    eprintln!(
+        "netplay: stopped at frame {} after {:.1} s, ping {} ms, delay {}; GBAs {:04b}, {}",
+        n.session.frame(),
+        t0.elapsed().as_secs_f64(),
+        n.session.ping(),
+        n.session.delay(),
+        gbas,
+        if net::in_menus(sys) { "in the menus" } else { "in the adventure" }
+    );
 }
 
 /// Save-state file: "FSAF", the field number (u32 LE), then the compressed machine state.

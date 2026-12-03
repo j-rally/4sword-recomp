@@ -5,6 +5,9 @@ use std::path::Path;
 
 pub const DEFAULT: &str = r#"# Four Swords Adventures - settings
 
+[game]
+disc = ""                # your disc image (empty: look next to the program, else ask)
+
 [video]
 fullscreen = false       # borderless fullscreen (F11 or Alt+Enter toggles)
 internal_scale = 4       # render at N x 640x528 (4 = 2560x2112, supersampled to your screen)
