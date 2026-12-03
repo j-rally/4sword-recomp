@@ -50,7 +50,8 @@ Everyone else:
 Then, with everyone in, the host presses Start and picks Hyrulean Adventure (the story)
 or Shadow Battle (fight each other). Choose a file and the number of players. When the
 game asks to create a file on the memory card, pick Yes (it starts on No).
-Everyone plays their own Link with their own controller, and each person's Game Boy Advance screen (inside houses, caves...) shows on their own PC.
+Everyone plays their own Link with their own controller, and each person's Game Boy
+Advance screen (inside houses, caves...) shows on their own PC.
 
 Good to know:
 - Join at the title screen. If someone joins in the middle of a level, they watch until
