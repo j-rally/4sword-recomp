@@ -161,10 +161,15 @@ Playable single-player, with no known emulation bugs at the time of writing.
 - Platforms other than Windows.
 
 **Multiplayer**
-- 2–4 players on one PC and online, with per-player GBA screens. Tested with real-game sessions
-  between processes over iroh (thousands of frames, every hash matching), late joins and rejoins,
-  joins at the title screen and mid-adventure, and 4 players.
-- Shadow Battle hasn't been tried.
+- 2–4 players on one PC and online, with per-player GBA screens, in Hyrulean Adventure and Shadow
+  Battle.
+- Tested with real-game sessions between processes over iroh, with every hash matching:
+  - thousands of frames;
+  - late joins and rejoins;
+  - joins at the title screen and mid-adventure;
+  - 4 players, one of them forced through a relay (`FSA_NET_RELAY_ONLY=1`), as between two strict
+    home routers.
+- Not yet played between different houses.
 
 ## Development tools
 
