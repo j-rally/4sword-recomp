@@ -13,6 +13,8 @@ pub struct Si {
     buf: [u8; 128],
     busy: bool,
     pending_reply: Option<(usize, Vec<u8>, bool)>,
+    /// Game Boy Advances on the ports that have one.
+    pub gba: [Option<crate::gba::GbaLink>; 4],
 }
 
 const CSR_TCINT: u32 = 1 << 31;
@@ -41,10 +43,6 @@ fn log_rumble() -> bool {
 /// Ports (bit per port) that answer as a Game Boy Advance (research only). Starts from
 /// FSA_FAKE_GBA="1,2" (0-based ports); serve mode can change it.
 pub static FAKE_GBA: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0xFF);
-fn gba_stat() -> u8 {
-    static S: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *S.get_or_init(|| std::env::var("FSA_GBA_STAT").ok().and_then(|v| u8::from_str_radix(&v, 16).ok()).unwrap_or(0))
-}
 fn fake_gba(ch: usize) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     let mut m = FAKE_GBA.load(Relaxed);
@@ -64,7 +62,7 @@ pub fn pad_words(p: &PadState) -> (u32, u32) {
 
 impl Si {
     pub fn new() -> Si {
-        Si { outbuf: [0; 4], inbuf: [(0, 0); 4], poll: 0, comcsr: 0, sr: 0, exilk: 0, buf: [0; 128], busy: false, pending_reply: None }
+        Si { outbuf: [0; 4], inbuf: [(0, 0); 4], poll: 0, comcsr: 0, sr: 0, exilk: 0, buf: [0; 128], busy: false, pending_reply: None, gba: Default::default() }
     }
 
     pub fn irq(&self) -> bool {
@@ -176,17 +174,11 @@ impl Si {
         let cmd = self.buf[0];
         let p = &pads[ch];
         let reply: Option<Vec<u8>> = if fake_gba(ch) {
-            // Research: answer as a Game Boy Advance (JOY BUS) and log what the game sends.
-            let r = match cmd {
-                0x00 | 0xFF => vec![0x00, 0x04, gba_stat()],
-                0x14 => vec![0, 0, 0, 0, 0x00],
-                0x15 => vec![0x00],
-                _ => vec![0x00],
-            };
-            if log_si() || true {
-                eprintln!("[gba{ch}] cmd {:02X} out {:02X?} pc {:08X} lr {:08X}", cmd, &self.buf[..out_len.min(8)], c.pc, c.lr);
+            if (cmd == 0xFF || cmd == 0x14) && std::env::var_os("FSA_GBA_STACK").is_some() {
+                eprintln!("[gba{ch}] cmd {cmd:02X} from {}", guest_stack(c));
             }
-            Some(r)
+            let link = self.gba[ch].get_or_insert_with(|| crate::gba::GbaLink::new(ch));
+            Some(link.command(&self.buf[..out_len.min(128)]))
         } else if !p.connected {
             None
         } else {
@@ -239,5 +231,34 @@ impl Si {
     pub fn snap(&mut self, s: &mut snap::Snap) {
         s.section("si");
         snap::fields!(s, self; outbuf, inbuf, poll, comcsr, sr, exilk, buf, busy, pending_reply);
+        for ch in 0..4 {
+            let mut has = self.gba[ch].is_some();
+            s.field(&mut has);
+            if s.is_loading() {
+                self.gba[ch] = has.then(|| crate::gba::GbaLink::new(ch));
+            }
+            if let Some(g) = &mut self.gba[ch] {
+                g.snap(s);
+            }
+        }
     }
+}
+
+/// The guest call chain (pc, lr, then saved LRs up the PowerPC back chain), for debug logs.
+fn guest_stack(c: &Cpu) -> String {
+    let rd = |a: u32| {
+        let o = (a & cpu::RAM_MASK) as usize;
+        c.ram.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]])).unwrap_or(0)
+    };
+    let mut s = format!("pc {:08X} lr {:08X}", c.pc, c.lr);
+    let mut sp = c.gpr[1];
+    for _ in 0..10 {
+        let next = rd(sp);
+        if next == 0 || next & 0xF000_0000 != 0x8000_0000 {
+            break;
+        }
+        s += &format!(" <- {:08X}", rd(next + 4));
+        sp = next;
+    }
+    s
 }

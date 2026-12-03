@@ -8,6 +8,7 @@
 pub mod ai;
 pub mod di;
 pub mod exi;
+pub mod gba;
 pub mod gx;
 pub mod si;
 pub mod vi;

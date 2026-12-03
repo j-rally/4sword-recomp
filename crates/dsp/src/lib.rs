@@ -173,6 +173,9 @@ pub struct Dsp {
     /// IRAM equals the compiled image (blocks usable); recomputed after IRAM writes.
     iram_ok: bool,
     iram_dirty: bool,
+    /// High-level emulation of the SDK's GBA JoyBoot key task (0 = not running; see `gba_task_step`).
+    gba_task: u8,
+    gba_mails: Vec<u32>,
 }
 
 #[derive(Default)]
@@ -238,6 +241,8 @@ impl Dsp {
             compiled: None,
             iram_ok: false,
             iram_dirty: true,
+            gba_task: 0,
+            gba_mails: Vec::new(),
         }
     }
 
@@ -900,14 +905,161 @@ impl Dsp {
         }
     }
 
+    /// Boot ROM routine at 0x80B5 (`boot_ucode`), called by microcode switching tasks for the
+    /// SDK's DSP task manager: DMA `IX3` bytes from main memory `IX0:IX1` to IRAM at `IX2`, then
+    /// start at `AR0`. (The outgoing microcode saves its own DRAM before calling it.)
+    fn rom_boot_ucode(&mut self, ctx: &mut Ctx) {
+        let mram = ((self.ix[0] as u32) << 16 | self.ix[1] as u32) & 0x01FF_FFFF;
+        let (addr, len, start) = (self.ix[2] as usize, self.ix[3] as usize, self.ar[0]);
+        let n = ctx.ram.len();
+        for k in 0..len / 2 {
+            let a = (mram as usize + 2 * k) % n;
+            self.iram[(addr + k) & 0xFFF] = u16::from_be_bytes([ctx.ram[a], ctx.ram[(a + 1) % n]]);
+        }
+        self.iram_dirty = true;
+        self.iram_ok = false;
+        if self.log_mail {
+            eprintln!("[dsp] boot_ucode: {len} bytes from {mram:08X} -> iram {addr:04X}, start {start:04X}");
+        }
+        for s in &mut self.stacks {
+            s.clear();
+        }
+        self.pc = start;
+        // The GBA JoyBoot key task: its crypto calls routines in the real boot ROM, so it is
+        // emulated at a high level instead (as Dolphin does).
+        if len == 0x380 && start == 0x10 {
+            let a = mram as usize;
+            let h = ctx.ram.get(a..a + len).map(|b| b.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01B3)));
+            if h == Some(GBA_TASK_HASH) {
+                self.gba_task = 1;
+                self.gba_mails.clear();
+                self.send_mail(0xDCD1_0000);
+            }
+        }
+    }
+
+    fn send_mail(&mut self, m: u32) {
+        self.dmb = m & 0x7FFF_FFFF;
+        self.dmb_hi = (self.dmb >> 16) as u16;
+        self.dmb_valid = true;
+        self.raise_cpu_int = true;
+        if self.log_mail {
+            eprintln!("[dsp] dsp->cpu {m:08X} (GBA task) step {}", self.steps);
+        }
+    }
+
+    /// One step of the GBA key task. Returns false while waiting for the CPU.
+    fn gba_task_step(&mut self, ctx: &mut Ctx) -> bool {
+        if self.dmb_valid || !self.cmb_valid {
+            return false;
+        }
+        let m = self.cmb | 0x8000_0000;
+        self.cmb_valid = false;
+        match self.gba_task {
+            1 => {
+                if m == 0xABBA_0000 {
+                    self.gba_task = 2;
+                }
+            }
+            2 => {
+                gba_crypto(ctx.ram, m & 0x01FF_FFFF, self.log_mail);
+                self.gba_task = 3;
+                self.send_mail(0xDCD1_0003);
+            }
+            3 => match m {
+                // The task manager starts the next task (back to audio) or resets the DSP.
+                0xCDD1_0001 => self.gba_task = 4,
+                0xCDD1_0002 => {
+                    self.gba_task = 0;
+                    self.enter_rom(true);
+                }
+                _ => {}
+            },
+            _ => {
+                self.gba_mails.push(m & 0x7FFF_FFFF);
+                if self.gba_mails.len() == 10 {
+                    let mails = std::mem::take(&mut self.gba_mails);
+                    self.gba_task = 0;
+                    self.task_switch(ctx, &mails);
+                }
+            }
+        }
+        true
+    }
+
+    /// `__DSP_exec_task` as the boot ROM carries it out: save the old task's DRAM (mails 0-2),
+    /// load the new task's IRAM (3-5), restore its DRAM if it is resuming (7-9), start at mail 6.
+    fn task_switch(&mut self, ctx: &mut Ctx, m: &[u32]) {
+        let n = ctx.ram.len();
+        let ra = |a: u32| (a & 0x01FF_FFFF) as usize;
+        if m[0] != 0 {
+            for k in 0..m[1] as usize / 2 {
+                let a = (ra(m[0]) + 2 * k) % n;
+                let v = self.dram[(m[2] as usize + k) & 0xFFF].to_be_bytes();
+                ctx.ram[a] = v[0];
+                ctx.ram[(a + 1) % n] = v[1];
+            }
+        }
+        for k in 0..m[4] as usize / 2 {
+            let a = (ra(m[3]) + 2 * k) % n;
+            self.iram[(m[5] as usize + k) & 0xFFF] = u16::from_be_bytes([ctx.ram[a], ctx.ram[(a + 1) % n]]);
+        }
+        self.iram_dirty = true;
+        self.iram_ok = false;
+        if m[7] != 0 {
+            for k in 0..m[8] as usize / 2 {
+                let a = (ra(m[7]) + 2 * k) % n;
+                self.dram[(m[9] as usize + k) & 0xFFF] = u16::from_be_bytes([ctx.ram[a], ctx.ram[(a + 1) % n]]);
+            }
+        }
+        if self.log_mail {
+            eprintln!("[dsp] task switch: IRAM {} bytes from {:08X}, DRAM {} bytes from {:08X}, start {:04X}", m[4], m[3], m[8], m[7], m[6]);
+        }
+        for s in &mut self.stacks {
+            s.clear();
+        }
+        self.pc = m[6] as u16;
+    }
+
     fn enter_rom(&mut self, send_feed: bool) {
         self.boot = Boot::Loader;
         self.loader = LoaderState::default();
+        if self.log_mail {
+            eprintln!("[dsp] microcode entered the boot ROM at {:04X}: ar {:04X?} ix {:04X?} wr {:04X?} ax {:04X?} ac {:04X?} st {:?}", self.pc, self.ar, self.ix, self.wr, self.ax,
+                self.ac.iter().map(|a| (a.h, a.m, a.l)).collect::<Vec<_>>(), self.stacks);
+        }
         if send_feed {
             self.dmb = 0x8071_FEED & 0x7FFF_FFFF;
             self.dmb_hi = (self.dmb >> 16) as u16;
             self.dmb_valid = true;
         }
+    }
+}
+
+const GBA_TASK_HASH: u64 = 0x8620_9180_A163_DE70;
+
+/// The GBA JoyBoot key task's computation (parameters at `addr`). From the challenge the GBA
+/// sent, it derives the key the program is encrypted with and the word the game sends back,
+/// which carries the program length.
+fn gba_crypto(ram: &mut [u8], addr: u32, log: bool) {
+    let a = addr as usize;
+    let rd = |ram: &[u8], o: usize| u32::from_be_bytes(ram[a + o..a + o + 4].try_into().unwrap());
+    let challenge = u32::from_le_bytes(ram[a..a + 4].try_into().unwrap());
+    let length = rd(ram, 12);
+    let dest = (rd(ram, 16) & 0x01FF_FFFF) as usize;
+    let key = challenge ^ 0x6F64_6573; // "sedo"
+    // Program length beyond the header, in 8-byte units, as the GBA BIOS decodes it.
+    let n = ((length + 7) & !7).saturating_sub(0x200) >> 3;
+    let mut session = (n & 0x7F) | ((n >> 7) & 0x7F) << 8;
+    if n >= 0x4000 {
+        session |= 0x1_0000;
+    }
+    let magic = if session & 0x200 != 0 { u32::from_le_bytes(*b"sedo") } else { u32::from_le_bytes(*b"Kawa") };
+    let word = session ^ magic;
+    ram[dest..dest + 4].copy_from_slice(&key.to_be_bytes());
+    ram[dest + 4..dest + 8].copy_from_slice(&word.to_be_bytes());
+    if log {
+        eprintln!("[dsp] GBA key task: challenge {challenge:08X} length {length} -> key {key:08X} word {word:08X} at {dest:08X}");
     }
 }
 
@@ -960,6 +1112,54 @@ impl Dsp {
                     n += 8;
                 }
                 Boot::Running => {
+                    if self.gba_task != 0 {
+                        if !self.gba_task_step(&mut ctx) {
+                            self.idle = true;
+                            break;
+                        }
+                        n += 8;
+                        continue;
+                    }
+                    if self.pc == 0x80B5 {
+                        self.rom_boot_ucode(&mut ctx);
+                        continue;
+                    }
+                    if self.pc == 0x80BC {
+                        // The same routine with a DRAM transfer first: AX1.L bytes from main memory
+                        // AX0.H:AX0.L to DRAM at AX1.H.
+                        let mram = ((self.ax[0].0 as u32) << 16 | self.ax[0].1 as u32) & 0x01FF_FFFF;
+                        let (addr, len) = (self.ax[1].0 as usize, self.ax[1].1 as usize);
+                        let nr = ctx.ram.len();
+                        for k in 0..len / 2 {
+                            let a = (mram as usize + 2 * k) % nr;
+                            self.dram[(addr + k) & 0xFFF] = u16::from_be_bytes([ctx.ram[a], ctx.ram[(a + 1) % nr]]);
+                        }
+                        if self.log_mail {
+                            eprintln!("[dsp] boot ROM DRAM load: {len} bytes from {mram:08X} -> dram {addr:04X}");
+                        }
+                        self.rom_boot_ucode(&mut ctx);
+                        continue;
+                    }
+                    // Boot ROM mailbox helpers (as called by SDK microcode):
+                    // 0x807E waits until the DSP->CPU mailbox is empty, 0x8078 until a CPU mail arrives.
+                    if self.pc == 0x807E || self.pc == 0x8078 {
+                        let wait = if self.pc == 0x807E { self.dmb_valid } else { !self.cmb_valid };
+                        if wait {
+                            self.idle = true;
+                            n += 8;
+                            break;
+                        }
+                        // The routine leaves the mailbox's high half (with its full bit) in ac0.m.
+                        let hi = if self.pc == 0x807E {
+                            self.dmb_hi | if self.dmb_valid { 0x8000 } else { 0 }
+                        } else {
+                            ((self.cmb >> 16) as u16 & 0x7FFF) | 0x8000
+                        };
+                        self.write_reg(R_ACM0, hi);
+                        self.pc = self.stacks[0].pop().unwrap_or(0);
+                        n += 4;
+                        continue;
+                    }
                     if self.pc & 0xF000 == 0x8000 {
                         // Microcode jumped back into the boot ROM: reset entry greets again.
                         let feed = self.pc == 0x8000;
@@ -1088,7 +1288,7 @@ impl Dsp {
         s.section("dspmem");
         snap::fields!(s, self; iram, dram, coef, ifx);
         s.section("dspmisc");
-        snap::fields!(s, self; cmb, cmb_valid, dmb_hi, dmb, dmb_valid, halted, in_reset, exceptions,
+        snap::fields!(s, self; gba_task, gba_mails, cmb, cmb_valid, dmb_hi, dmb, dmb_valid, halted, in_reset, exceptions,
             ext_int_pending, loader, idle, last_poll, side_effects, last_back, raise_cpu_int, steps);
         let mut loader_mode = self.boot == Boot::Loader;
         s.field(&mut loader_mode);
