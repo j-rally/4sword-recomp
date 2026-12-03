@@ -23,7 +23,7 @@ executable and your saves stay local and are git-ignored.
 | `crates/netplay` | Online play: lockstep sessions with a host, the wire protocol, and the iroh transport (invite codes, hole punching, relays). |
 | `crates/snap` | Save-state serialisation, used to send the game to players who join. |
 | `crates/rt` | Boots the system: loads the DOL, sets up low memory and ties CPU, hardware and timing together. |
-| `app` | The `fsa` program: window, in-game menu, frame pacing, audio output (`cpal`), controller input (`gilrs`), online play, config and saves. |
+| `app` | The `fsa` program: window, in-game menu, frame pacing, audio output (`cpal`), controller input (SDL3), online play, rewind, config and saves. |
 
 Timing is deterministic: each recompiled block advances a cycle counter, and interrupts, video retrace
 and audio fire at exact guest times.
@@ -33,7 +33,7 @@ and audio fire at exact guest times.
 | Platform | Status |
 |---|---|
 | **Windows 10/11, x86-64** | Supported and tested (RTX 4070 Ti SUPER, 144 Hz display). Direct3D 12 or Vulkan GPU required. |
-| Linux, x86-64 | Not tested. The code is portable (wgpu, cpal, gilrs, winit), so it may build and run. |
+| Linux, x86-64 | Not tested. The code is portable (wgpu, cpal, SDL3, winit), so it may build and run. |
 | macOS | Not tested. It should build in principle (wgpu uses Metal); controller support is unverified. |
 
 A fairly fast CPU is needed: the emulated audio DSP and the game itself share about 16 ms per frame on
@@ -71,7 +71,12 @@ settings. Saves go to `saves\MemoryCardA.raw` next to the program.
 
 ### Controls
 
-| GameCube | Xbox controller | Keyboard |
+Controllers go through [SDL3](https://libsdl.org) (built into the program, no DLLs): Xbox,
+PlayStation (DualShock 4, DualSense), Switch Pro and Joy-Cons, GameCube controllers on a USB adapter
+(official or Mayflash in Wii U mode), 8BitDo and most other gamepads. Buttons go by position, so the
+bottom face button is A whatever its label; GameCube controllers on an adapter play as themselves.
+
+| GameCube | Xbox layout | Keyboard |
 |---|---|---|
 | Control stick | Left stick | Arrow keys |
 | C-stick | Right stick | I J K L |
@@ -80,12 +85,26 @@ settings. Saves go to `saves\MemoryCardA.raw` next to the program.
 | L / R | LT / RT | Q / E |
 | Start | Start | Enter |
 | D-pad | D-pad | — |
+| *Fast-forward* | RS (click) | Tab |
+| *Rewind (hold)* | LB | Backspace |
 
-All bindings and the stick deadzone can be changed in `config.toml`. Rumble is passed through.
-F11 or Alt+Enter toggles borderless fullscreen; the game starts in a window.
+Rebind any of these in Menu → *Controls* (choose a line, then press the new button or key), or in
+`config.toml`. Rumble is passed through. F11 or Alt+Enter toggles borderless fullscreen.
 
-The **menu** opens with the controller's Back (View) button or Esc: Play online, Players on this PC,
-Fullscreen, Volume and Quit. It's driven by the D-pad or stick, A to choose and B to go back.
+The **menu** opens with the controller's Back (View) button or Esc. It's driven by the D-pad or
+stick, A to choose and B to go back:
+- **Play online**, **Players on this PC**, **Volume**, **Quit**.
+- **Save states:** 8 slots. Save the game exactly as it is and come back to it later (the game's own
+  saves work as usual).
+- **Controls:** rebinding, and *Reset to defaults*.
+- **Video:** resolution (1x–8x, 528p–4224p; anything above the window's size is supersampled, which
+  smooths edges), widescreen, where the GBA screens go (*Auto*, *Corners* or *Bottom row*) and their
+  size, fast-forward speed (2x–8x) and fullscreen.
+
+**Rewind** keeps the last minute (a snapshot a second, compressed in the background, about 100 MB):
+hold LB or Backspace to step back through it. **Fast-forward** runs the game 2–8 times faster with
+the sound muted. Both are for playing alone or on one PC; online games turn them off, and loading a
+save state is the host's job there.
 
 ## Multiplayer
 
@@ -127,14 +146,14 @@ How it works:
   home routers, and falls back to public relays. Traffic is encrypted end to end. The invite code is
   the host's public key, kept in `netplay_key.bin`, so it stays the same between sessions.
 
-### Widescreen (experimental)
+### Widescreen
 
-Set `widescreen = true` under `[video]` in `config.toml` for a 16:9 picture. The renderer draws the
+Menu → *Video* → *Widescreen 16:9* (or `widescreen = true` under `[video]`). The renderer draws the
 game's 608x448 picture 796 pixels wide, so you see more of the world at the sides. Menus, text, the
 HUD and the Game Boy Advance overlay keep their original positions, and fades stretch to the new
-edges. Cutscenes and menus look right. In the field, the game only streams in the map tiles that a
-4:3 screen needs, so the extra strip (mostly on the right) often shows the background instead of the
-map. Fixing that needs a patch to the game's tile streaming, so widescreen is off by default.
+edges. The game draws each area's whole map and its camera stops at the area's edge, so near an edge
+the wider view would show what lies beyond it. There the field is moved sideways (on screen only)
+so the view stays on the map. It changes nothing in the game itself, so it is safe online.
 
 ## Current status
 
@@ -151,13 +170,10 @@ Playable single-player, with no known emulation bugs at the time of writing.
 - Deterministic runs: 6,000-frame RAM/register hashes reproduce exactly, and the recompiled code
   matched the interpreter bit for bit for about 17,000 frames.
 
-**Partly working**
-- Widescreen: correct in cutscenes and menus. In the field, map tiles are missing at the sides
-  (see above).
-
 **Not yet verified**
 - The rest of Level 1 (waterfall caves, boss) and Levels 2–8.
-- Stick feel and rumble on a physical Xbox controller (tested with a virtual pad).
+- PlayStation, Switch and GameCube-adapter controllers on real hardware (the Xbox Series controller
+  is tested, stick and rumble).
 - Platforms other than Windows.
 
 **Multiplayer**

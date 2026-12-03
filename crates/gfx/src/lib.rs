@@ -17,7 +17,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use vertex::InVertex;
 use xform::{OutVertex, ScreenSetup, Xf};
 
-pub use render::{Gfx, GfxStats, TexCache};
+pub use render::{Gfx, GfxStats, PanelLayout, PanelPlace, TexCache};
 
 pub const EFB_W: u32 = 640;
 pub const EFB_H: u32 = 528;
@@ -132,6 +132,27 @@ struct Back {
     state: Option<Box<DrawState>>,
     /// The next draw must start a new batch (the state was resent).
     fresh: bool,
+    /// Widescreen pan for this field's world draws (from the last field's extent), and the
+    /// horizontal extent of this field's world draws so far.
+    pan: f32,
+    ext: (f32, f32),
+}
+
+/// Widescreen: how far to move the field left so the wider view stays within the area's map,
+/// whose drawn extent (native pixels) was `ext`. The map is drawn whole and the camera stops
+/// at its edges, so at an edge the extra columns would show what lies past it.
+fn wide_pan(ext: (f32, f32)) -> f32 {
+    let pad = wide_pad() as f32;
+    let (l, r) = ext;
+    if pad == 0.0 || l > r {
+        return 0.0;
+    }
+    let sw = SCREEN_W as f32;
+    if r - l <= sw + 2.0 * pad {
+        // Narrower than the view: centre it.
+        return ((l + r - sw) / 2.0).round();
+    }
+    0f32.clamp(l + pad, r - sw - pad).round()
 }
 
 /// Vertices a primitive of `n` input vertices becomes as a triangle list.
@@ -178,7 +199,7 @@ impl Renderer {
         let worker = std::thread::Builder::new()
             .name("gx render".into())
             .spawn(move || {
-                let mut back = Back { xf: Xf::new(), outv: Vec::new(), tri: Vec::new(), idx: Vec::new(), state: None, fresh: true };
+                let mut back = Back { xf: Xf::new(), outv: Vec::new(), tri: Vec::new(), idx: Vec::new(), state: None, fresh: true, pan: 0.0, ext: (f32::MAX, f32::MIN) };
                 while let Ok(mut p) = rx.recv() {
                     back.run(&mut g2.lock().unwrap(), &p);
                     p.clear();
@@ -508,7 +529,7 @@ impl GpuBackend for GpuHandle {
         let (ox, oy) = r.offsets();
         if DRAW_LOG.load(std::sync::atomic::Ordering::Relaxed) {
             let mut outv = Vec::new();
-            r.xf.transform(&r.pkt.verts[off..], &ScreenSetup { off_x: ox as f32, off_y: oy as f32 }, &mut outv);
+            r.xf.transform(&r.pkt.verts[off..], &ScreenSetup { off_x: ox as f32, off_y: oy as f32, pan: 0.0 }, &mut outv);
             r.log_draw(prim, &outv);
         }
         if dbg_flag(&LOG_IND, "FSA_LOG_IND") {
@@ -567,6 +588,8 @@ impl Renderer {
             }
             let c0 = outv.first().map(|v| v.col0).unwrap_or_default();
             let g = hw::GATHER_PC.load(std::sync::atomic::Ordering::Relaxed);
+            let proj: Vec<f32> = (0..6).map(|i| r.xf.regf(0x1020 + i)).collect();
+            eprint!("[proj] {} {:?} ", if r.xf.reg(0x1026) != 0 { "ortho" } else { "persp" }, proj);
             eprintln!("[draw] pc {:08X} lr {:08X} p{prim:02X} n{} box {},{}-{},{} cm0 {:06X} cm1 {:06X} z {:02X} at {:06X} col0 {:?} k {:06X}/{:06X} creg {:06X?}{st}",
                 g >> 32, g as u32, outv.len(), to(x0, 608.0), to(-y1, 448.0), to(x1, 608.0), to(-y0, 448.0), r.bp[0x41] & 0xFF_FFFF, r.bp[0x42] & 0xFF_FFFF,
                 r.bp[0x40] & 0x1F, r.bp[0xF3] & 0xFF_FFFF, c0, r.kreg_raw[0], r.kreg_raw[1], &r.creg_raw[..]);
@@ -616,7 +639,11 @@ impl Back {
                 Cmd::FreeTex(id) => {
                     g.texs.lock().unwrap().remove(id);
                 }
-                Cmd::EndField => g.end_field(),
+                Cmd::EndField => {
+                    self.pan = wide_pan(self.ext);
+                    self.ext = (f32::MAX, f32::MIN);
+                    g.end_field()
+                }
             }
         }
     }
@@ -624,7 +651,9 @@ impl Back {
     #[allow(clippy::too_many_arguments)]
     fn draw(&mut self, g: &mut Gfx, prim: u8, cull: u8, ntex: u8, scr: (f32, f32), lp: u32, verts: &[InVertex]) {
         self.outv.clear();
-        self.xf.transform(verts, &ScreenSetup { off_x: scr.0, off_y: scr.1 }, &mut self.outv);
+        if let Some((l, r)) = self.xf.transform(verts, &ScreenSetup { off_x: scr.0, off_y: scr.1, pan: self.pan }, &mut self.outv) {
+            self.ext = (self.ext.0.min(l), self.ext.1.max(r));
+        }
         self.triangulate(prim, lp);
         let added = (self.tri.len() + self.idx.len()) as u32;
         if added == 0 {

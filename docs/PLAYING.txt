@@ -4,7 +4,8 @@ FOUR SWORDS ADVENTURES - PC version with online play
 WHAT YOU NEED
 - A Windows 10 or 11 PC (64-bit) with a CPU from 2013 or newer and a graphics card
   that does Vulkan or DirectX 12 (almost any gaming PC or laptop from the last ~8 years).
-- An Xbox controller (wired or wireless) is best. A keyboard works too.
+- A controller: Xbox, PlayStation, Switch Pro, a GameCube controller on a USB adapter,
+  or most other gamepads (wired or Bluetooth). A keyboard works too.
 - Your own disc image of The Legend of Zelda: Four Swords Adventures (USA, GameCube).
   It is NOT included. Dump your own disc (a Wii with homebrew can do it). The file ends
   in .iso, .gcm or .ciso.
@@ -20,15 +21,25 @@ SETTING UP (once)
    (Or put the disc image in this folder and it is found by itself.)
 
 CONTROLS
-- Xbox controller: plays like a GameCube controller (A, B, X, Y, LT = L, RT = R,
-  RB = Z, Start). Back (View) button opens the menu.
+- Controller: plays like a GameCube controller. Buttons go by where they are, Xbox
+  style: bottom = A, right = B, left = X, top = Y, LT = L, RT = R, RB = Z, Start.
+  (On PlayStation: Cross = A, Circle = B. On Switch: B = A, A = B.) The Back / View /
+  Share / Minus button opens the menu. A GameCube controller plays as itself.
 - Keyboard: arrows move, X = A, Z = B, C = X, V = Y, Space = Z, Q = L, E = R,
   Enter = Start, Esc opens the menu. F11 or Alt+Enter = fullscreen.
+- Rewind: hold LB (or Backspace) to go back in time, up to a minute.
+- Fast-forward: click the right stick (or Tab) to switch it on and off.
+- Change any button in Menu -> Controls.
 
 THE MENU (Back/View button or Esc)
 - Play online: host a game or join one.
+- Save states: save the game exactly as it is (8 slots) and load it again later.
 - Players on this PC: how many people play on this PC, each with their own controller.
-- Fullscreen, Volume, Quit.
+- Controls: change buttons. Pick a line, then press the new button or key.
+- Video: sharper picture (Resolution), Widescreen 16:9, where the Game Boy Advance
+  screens go and how big, fast-forward speed, fullscreen.
+- Volume, Quit.
+Rewind, fast-forward and loading a save state are off in online games.
 
 PLAYING ONLINE TOGETHER
 Everyone must use the exact same copy of this program (the same zip). If someone gets

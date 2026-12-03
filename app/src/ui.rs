@@ -89,7 +89,22 @@ pub struct Info {
     pub fullscreen: bool,
     /// A message for the online screen (text, colour).
     pub note: Option<(String, u32)>,
+    /// Controls: (what, controller button, key) per bindable thing.
+    pub binds: Vec<(String, String, String)>,
+    /// Video settings.
+    pub scale: u32,
+    pub wide: bool,
+    pub gba_layout: String,
+    pub gba_size: String,
+    pub ff_speed: u32,
+    /// Save slots: what each holds ("" = empty).
+    pub slots: Vec<String>,
+    /// Seconds that can be rewound.
+    pub rewind_secs: usize,
 }
+
+/// Save slots in the menu.
+pub const SLOTS: usize = 8;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -103,6 +118,17 @@ pub enum Action {
     Fullscreen,
     Volume(f32),
     Quit,
+    SaveState(usize),
+    LoadState(usize),
+    /// Start waiting for a button or key for bindable thing `n` (`input::BINDABLE`).
+    StartBind(usize),
+    ResetControls,
+    Scale(u32),
+    Widescreen,
+    /// Cycle the GBA screen placement / size by +-1.
+    GbaLayout(i32),
+    GbaSize(i32),
+    FastForwardSpeed(u32),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -110,12 +136,19 @@ enum Screen {
     Main,
     Online,
     Quit,
+    States,
+    Controls,
+    Video,
 }
 
 pub struct Menu {
     pub open: bool,
     screen: Screen,
     sel: usize,
+    /// Save slot shown on the Save states screen.
+    slot: usize,
+    /// Waiting for a button or key to bind thing `n`.
+    pub capture: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -132,11 +165,23 @@ enum Item {
     Leave,
     Back,
     QuitYes,
+    States,
+    Controls,
+    Video,
+    Save,
+    Load,
+    Bind(usize),
+    ResetControls,
+    Scale,
+    Wide,
+    GbaLayout,
+    GbaSize,
+    FfSpeed,
 }
 
 impl Menu {
     pub fn new() -> Menu {
-        Menu { open: false, screen: Screen::Main, sel: 0 }
+        Menu { open: false, screen: Screen::Main, sel: 0, slot: 0, capture: None }
     }
 
     fn items(&self, info: &Info) -> Vec<(Item, String)> {
@@ -149,12 +194,45 @@ impl Menu {
                 vec![
                     (Item::Resume, "Resume".into()),
                     (Item::Online, online.into()),
+                    (Item::States, "Save states".into()),
                     (Item::Players, format!("Players on this PC: < {} >", info.local_players)),
-                    (Item::Fullscreen, format!("Fullscreen: {}", if info.fullscreen { "On" } else { "Off" })),
+                    (Item::Controls, "Controls".into()),
+                    (Item::Video, "Video".into()),
                     (Item::Volume, format!("Volume: < {}% >", (info.volume * 100.0).round())),
                     (Item::Quit, "Quit".into()),
                 ]
             }
+            Screen::States => {
+                let what = info.slots.get(self.slot).filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| "empty".into());
+                vec![
+                    (Item::Save, format!("Save to slot < {} >", self.slot + 1)),
+                    (Item::Load, format!("Load slot {} ({what})", self.slot + 1)),
+                    (Item::Back, "Back".into()),
+                ]
+            }
+            Screen::Controls => {
+                let mut v: Vec<(Item, String)> = info
+                    .binds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (what, pad, key))| {
+                        let pad = if self.capture == Some(i) { "press...".to_string() } else { pad.clone() };
+                        (Item::Bind(i), format!("{what:<14}{pad:<10}{key}"))
+                    })
+                    .collect();
+                v.push((Item::ResetControls, "Reset to defaults".into()));
+                v.push((Item::Back, "Back".into()));
+                v
+            }
+            Screen::Video => vec![
+                (Item::Scale, format!("Resolution: < {}x > ({}p)", info.scale, info.scale * 528)),
+                (Item::Wide, format!("Widescreen 16:9: {}", if info.wide { "On" } else { "Off" })),
+                (Item::GbaLayout, format!("GBA screens: < {} >", info.gba_layout)),
+                (Item::GbaSize, format!("GBA screen size: < {} >", info.gba_size)),
+                (Item::FfSpeed, format!("Fast-forward speed: < {}x >", info.ff_speed)),
+                (Item::Fullscreen, format!("Fullscreen: {}", if info.fullscreen { "On" } else { "Off" })),
+                (Item::Back, "Back".into()),
+            ],
             Screen::Online => match &info.online {
                 Some(o) if o.ended.is_some() => vec![(Item::Leave, "OK".into())],
                 Some(o) if o.hosting => vec![(Item::Copy, "Copy invite code".into()), (Item::Leave, "Stop hosting".into()), (Item::Back, "Back".into())],
@@ -192,9 +270,25 @@ impl Menu {
                 }
                 continue;
             }
+            // Waiting for a button to bind: the menu button cancels, the rest is the window's.
+            if self.capture.is_some() {
+                if n == Nav::Menu {
+                    self.capture = None;
+                }
+                continue;
+            }
             let items = self.items(info);
             self.sel = self.sel.min(items.len().saturating_sub(1));
             let item = items[self.sel].0;
+            // Back to the main screen, on the item that led here.
+            let back_to = |s: Screen| match s {
+                Screen::Online => 1,
+                Screen::States => 2,
+                Screen::Controls => 4,
+                Screen::Video => 5,
+                Screen::Quit => 7,
+                Screen::Main => 0,
+            };
             match n {
                 Nav::Menu => self.open = false,
                 Nav::Up => self.sel = (self.sel + items.len() - 1) % items.len(),
@@ -203,8 +297,8 @@ impl Menu {
                     if self.screen == Screen::Main {
                         self.open = false;
                     } else {
+                        self.sel = back_to(self.screen);
                         self.screen = Screen::Main;
-                        self.sel = 1;
                     }
                 }
                 Nav::Left | Nav::Right => {
@@ -212,6 +306,12 @@ impl Menu {
                     match item {
                         Item::Players => out.push(Action::LocalPlayers(((info.local_players as i32 - 1 + d).rem_euclid(4) + 1) as usize)),
                         Item::Volume => out.push(Action::Volume((info.volume + d as f32 * 0.1).clamp(0.0, 2.0))),
+                        Item::Save | Item::Load => self.slot = (self.slot as i32 + d).rem_euclid(SLOTS as i32) as usize,
+                        Item::Scale => out.push(Action::Scale((info.scale as i32 + d).clamp(1, 8) as u32)),
+                        Item::GbaLayout => out.push(Action::GbaLayout(d)),
+                        Item::GbaSize => out.push(Action::GbaSize(d)),
+                        Item::FfSpeed => out.push(Action::FastForwardSpeed((info.ff_speed as i32 + d).clamp(2, 8) as u32)),
+                        Item::Wide => out.push(Action::Widescreen),
                         _ => {}
                     }
                 }
@@ -221,6 +321,30 @@ impl Menu {
                         self.screen = Screen::Online;
                         self.sel = 0;
                     }
+                    Item::States => {
+                        self.screen = Screen::States;
+                        self.sel = 0;
+                    }
+                    Item::Controls => {
+                        self.screen = Screen::Controls;
+                        self.sel = 0;
+                    }
+                    Item::Video => {
+                        self.screen = Screen::Video;
+                        self.sel = 0;
+                    }
+                    Item::Save => out.push(Action::SaveState(self.slot)),
+                    Item::Load => out.push(Action::LoadState(self.slot)),
+                    Item::Bind(i) => {
+                        self.capture = Some(i);
+                        out.push(Action::StartBind(i));
+                    }
+                    Item::ResetControls => out.push(Action::ResetControls),
+                    Item::Scale => out.push(Action::Scale(info.scale % 8 + 1)),
+                    Item::Wide => out.push(Action::Widescreen),
+                    Item::GbaLayout => out.push(Action::GbaLayout(1)),
+                    Item::GbaSize => out.push(Action::GbaSize(1)),
+                    Item::FfSpeed => out.push(Action::FastForwardSpeed(if info.ff_speed >= 8 { 2 } else { info.ff_speed + 1 })),
                     Item::Players => out.push(Action::LocalPlayers(info.local_players % 4 + 1)),
                     Item::Fullscreen => out.push(Action::Fullscreen),
                     Item::Volume => out.push(Action::Volume(if info.volume >= 1.0 { 0.0 } else { (info.volume + 0.25).min(1.0) })),
@@ -243,8 +367,8 @@ impl Menu {
                         self.sel = 0;
                     }
                     Item::Back => {
+                        self.sel = back_to(self.screen);
                         self.screen = Screen::Main;
-                        self.sel = 1;
                     }
                 },
             }
@@ -259,7 +383,7 @@ impl Menu {
         }
         c.fill(0, 0, c.w as i32, c.h as i32, 0x90_00_00_00);
         let (w, h) = (c.w as i32, c.h as i32);
-        let pw = 560.min(w - 16);
+        let pw = if self.screen == Screen::Controls { 640 } else { 560 }.min(w - 16);
         let px = (w - pw) / 2;
         let items = self.items(info);
         let mut body: Vec<(String, u32)> = Vec::new();
@@ -267,7 +391,38 @@ impl Menu {
             Screen::Main => "Four Swords Adventures",
             Screen::Online => "Play online",
             Screen::Quit => "Quit?",
+            Screen::States => "Save states",
+            Screen::Controls => "Controls",
+            Screen::Video => "Video",
         };
+        match self.screen {
+            Screen::States => {
+                body.push(("Save the game exactly as it is now, and come back to it".into(), WHITE));
+                body.push(("later. (The game's own saves still work as usual.)".into(), WHITE));
+                body.push(("".into(), WHITE));
+                body.push((format!("Rewind: hold LB or Backspace (last {} s kept).", info.rewind_secs), DIM));
+                body.push(("Fast-forward: press RS or Tab. (Change in Controls.)".into(), DIM));
+                if info.online.as_ref().map(|o| o.ended.is_none()).unwrap_or(false) {
+                    body.push(("".into(), WHITE));
+                    body.push(("In an online game you can save, but not load, rewind".into(), GOLD));
+                    body.push(("or fast-forward.".into(), GOLD));
+                }
+            }
+            Screen::Controls => {
+                if self.capture.is_some() {
+                    body.push(("Press the controller button or key to use.".into(), GOLD));
+                    body.push(("(Esc or View/Back: cancel)".into(), DIM));
+                } else {
+                    body.push(("Pick one, then press the new button or key.".into(), WHITE));
+                    body.push(("GameCube controllers on an adapter play as themselves.".into(), DIM));
+                }
+            }
+            Screen::Video => {
+                body.push(("Higher resolution is sharper and smoother, and needs a".into(), WHITE));
+                body.push(("faster graphics card. 4x suits most gaming PCs.".into(), WHITE));
+            }
+            _ => {}
+        }
         if self.screen == Screen::Online {
             match &info.online {
                 None => {
@@ -305,7 +460,7 @@ impl Menu {
             }
         }
         if let Some((n, col)) = &info.note {
-            if self.screen == Screen::Online {
+            if self.screen != Screen::Main {
                 for l in wrap(n, 52) {
                     body.push((l, *col));
                 }
@@ -319,7 +474,10 @@ impl Menu {
             Some(o) if self.screen == Screen::Online && o.ended.is_none() => o.roster.clone(),
             _ => Vec::new(),
         };
-        let ph = 40 + body.len() as i32 * 12 + code_lines.len() as i32 * 20 + if roster.is_empty() { 0 } else { 14 + roster.len() as i32 * 14 } + items.len() as i32 * 22 + 24;
+        let header = self.screen == Screen::Controls;
+        // Controls lists 12 rows: tighter.
+        let row = if header { 18 } else { 22 };
+        let ph = 40 + body.len() as i32 * 12 + code_lines.len() as i32 * 20 + if roster.is_empty() { 0 } else { 14 + roster.len() as i32 * 14 } + items.len() as i32 * row + 24 + if header { row } else { 0 };
         let py = ((h - ph) / 2).max(4);
         c.panel(px, py, pw, ph, PANEL, 0xFF_50_60_80);
         c.text_centered(w / 2, py + 10, title, 2, GOLD);
@@ -352,14 +510,18 @@ impl Menu {
             y += 10;
         }
         y += 6;
+        if header {
+            c.text(px + 34, y, &format!("{:<14}{:<10}{}", "GameCube", "Controller", "Keyboard"), 2, GOLD);
+            y += row;
+        }
         for (i, (_, label)) in items.iter().enumerate() {
             let selected = i == self.sel.min(items.len() - 1);
             if selected {
-                c.fill(px + 8, y - 3, pw - 16, 20, 0xFF_30_3C_58);
+                c.fill(px + 8, y - 2, pw - 16, row - 2, 0xFF_30_3C_58);
                 c.text(px + 14, y, ">", 2, GOLD);
             }
             c.text(px + 34, y, label, 2, if selected { WHITE } else { DIM });
-            y += 22;
+            y += row;
         }
         let hint = "A / Enter: choose    B / Backspace: back    View / Esc: close";
         c.text_centered(w / 2, (py + ph + 6).min(h - 10), hint, 1, DIM);
@@ -405,15 +567,43 @@ mod tests {
         m.handle(&[Nav::Menu], &info);
         assert!(m.open);
         // Players on this PC: right goes 1 -> 2, left wraps 1 -> 4.
-        assert_eq!(m.handle(&[Nav::Down, Nav::Down, Nav::Right], &info), [Action::LocalPlayers(2)]);
+        assert_eq!(m.handle(&[Nav::Down, Nav::Down, Nav::Down, Nav::Right], &info), [Action::LocalPlayers(2)]);
         assert_eq!(m.handle(&[Nav::Left], &info), [Action::LocalPlayers(4)]);
         // Online -> Host.
-        assert_eq!(m.handle(&[Nav::Up, Nav::Accept, Nav::Accept], &info), [Action::Host]);
+        assert_eq!(m.handle(&[Nav::Up, Nav::Up, Nav::Accept, Nav::Accept], &info), [Action::Host]);
         // Back out and quit (asks first).
         m.handle(&[Nav::Back], &info);
         assert!(m.handle(&[Nav::Up, Nav::Up, Nav::Accept], &info).is_empty());
         assert_eq!(m.handle(&[Nav::Up, Nav::Accept], &info), [Action::Quit]);
         let mut c = Canvas::new(640, 360);
+        m.draw(&mut c, &info);
+        assert!(c.px.iter().any(|&p| p == GOLD));
+    }
+
+    #[test]
+    fn sub_screens() {
+        let mut m = Menu::new();
+        let mut info = Info { local_players: 1, volume: 1.0, scale: 4, ff_speed: 3, slots: vec![String::new(); SLOTS], ..Default::default() };
+        info.binds = crate::input::BINDABLE.iter().map(|(w, _)| (w.to_string(), "A".into(), "X".into())).collect();
+        m.show();
+        // Save states: slot 2 (right), save; then load slot 1.
+        assert_eq!(m.handle(&[Nav::Down, Nav::Down, Nav::Accept, Nav::Right, Nav::Accept], &info), [Action::SaveState(1)]);
+        assert_eq!(m.handle(&[Nav::Left, Nav::Down, Nav::Accept], &info), [Action::LoadState(0)]);
+        // Back lands on Save states; on to Controls: binding B waits for a button.
+        m.handle(&[Nav::Back], &info);
+        assert_eq!(m.handle(&[Nav::Down, Nav::Down, Nav::Accept, Nav::Down, Nav::Accept], &info), [Action::StartBind(1)]);
+        assert_eq!(m.capture, Some(1));
+        let mut c = Canvas::new(640, 360);
+        m.draw(&mut c, &info);
+        // While waiting, navigation is ignored; the menu button cancels.
+        assert!(m.handle(&[Nav::Down, Nav::Accept, Nav::Menu], &info).is_empty());
+        assert_eq!(m.capture, None);
+        assert!(m.open);
+        // Video: resolution up and down, widescreen, GBA screens.
+        m.handle(&[Nav::Back], &info);
+        assert_eq!(m.handle(&[Nav::Down, Nav::Accept, Nav::Right, Nav::Left], &info), [Action::Scale(5), Action::Scale(3)]);
+        assert_eq!(m.handle(&[Nav::Down, Nav::Accept, Nav::Down, Nav::Right, Nav::Down, Nav::Left], &info), [Action::Widescreen, Action::GbaLayout(1), Action::GbaSize(-1)]);
+        assert_eq!(m.handle(&[Nav::Down, Nav::Right], &info), [Action::FastForwardSpeed(4)]);
         m.draw(&mut c, &info);
         assert!(c.px.iter().any(|&p| p == GOLD));
     }

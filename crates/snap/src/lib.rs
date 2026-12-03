@@ -15,7 +15,12 @@ pub struct Snap {
 
 impl Snap {
     pub fn saver() -> Snap {
-        Snap { buf: Vec::with_capacity(48 << 20), pos: 0, loading: false, error: None, version: u32::MAX }
+        Snap::saver_into(Vec::with_capacity(64 << 20))
+    }
+    /// Save into `buf` (emptied first; its memory is reused, which is much faster than fresh).
+    pub fn saver_into(mut buf: Vec<u8>) -> Snap {
+        buf.clear();
+        Snap { buf, pos: 0, loading: false, error: None, version: u32::MAX }
     }
     pub fn loader(buf: Vec<u8>) -> Snap {
         Snap { buf, pos: 0, loading: true, error: None, version: u32::MAX }

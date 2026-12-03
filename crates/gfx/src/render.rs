@@ -10,6 +10,28 @@ use wgpu::util::DeviceExt;
 pub const EFB_COLOR_FMT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub const EFB_DEPTH_FMT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+/// Where the GBA screens go.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PanelPlace {
+    #[default]
+    Auto,
+    Corners,
+    Bottom,
+}
+
+/// GBA screen placement and size (0 small, 1 medium, 2 large).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PanelLayout {
+    pub place: PanelPlace,
+    pub size: u8,
+}
+
+impl Default for PanelLayout {
+    fn default() -> Self {
+        PanelLayout { place: PanelPlace::Auto, size: 1 }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct DrawRegs {
     pub cmode0: u32,
@@ -310,7 +332,23 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
   o.uv = mix(rect.xy, rect.zw, vec2<f32>(p.x, 1.0 - p.y));
   return o;
 }
-@fragment fn fs(v: V) -> @location(0) vec4<f32> { return vec4<f32>(textureSample(src, smp, v.uv).rgb, 1.0); }
+// Scaling down (the game renders at several times the screen's resolution): average every
+// source pixel under this screen pixel (bilinear taps at most 2 texels apart), so the extra
+// resolution becomes anti-aliasing instead of shimmer. Scaling up: one tap.
+@fragment fn fs(v: V) -> @location(0) vec4<f32> {
+  let dims = vec2<f32>(textureDimensions(src));
+  let fp = vec2<f32>(abs(dpdx(v.uv).x), abs(dpdy(v.uv).y)) * dims;
+  let n = clamp(ceil(fp * 0.5), vec2<f32>(1.0), vec2<f32>(4.0));
+  let stp = fp / n / dims;
+  let start = v.uv - stp * (n - 1.0) * 0.5;
+  var acc = vec3<f32>(0.0);
+  for (var y = 0.0; y < n.y; y += 1.0) {
+    for (var x = 0.0; x < n.x; x += 1.0) {
+      acc += textureSampleLevel(src, smp, start + stp * vec2<f32>(x, y), 0.0).rgb;
+    }
+  }
+  return vec4<f32>(acc / (n.x * n.y), 1.0);
+}
 @fragment fn fs_alpha(v: V) -> @location(0) vec4<f32> { return textureSample(src, smp, v.uv); }
 "#;
 
@@ -1103,9 +1141,11 @@ impl Gfx {
     }
 
     /// Draw the players' GBA screens (`(player, 240x160 pixels as 0xAARRGGBB)`) over the
-    /// presented picture: in the side bars beside the 4:3 game picture when they are wide enough
-    /// (P1/P3 left, P2/P4 right), otherwise small in the picture's corners. Call after `blit`.
-    pub fn panels(&mut self, enc: &mut wgpu::CommandEncoder, vis_w: u32, target: &wgpu::TextureView, fmt: wgpu::TextureFormat, tw: u32, th: u32, list: &[(usize, &[u32])]) {
+    /// presented picture. `layout`: Auto puts them in the side bars beside the game picture when
+    /// they are wide enough (P1/P3 left, P2/P4 right), otherwise in the picture's corners;
+    /// Corners always uses the corners; Bottom puts them in a row along the bottom. Call after `blit`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn panels(&mut self, enc: &mut wgpu::CommandEncoder, vis_w: u32, target: &wgpu::TextureView, fmt: wgpu::TextureFormat, tw: u32, th: u32, list: &[(usize, &[u32])], layout: PanelLayout) {
         let Some(pipe) = self.blit_pipes.get(&fmt).cloned() else { return };
         if list.is_empty() {
             return;
@@ -1157,7 +1197,10 @@ impl Gfx {
             multiview_mask: None,
         });
         pass.set_pipeline(&pipe);
-        for &(p, _) in list {
+        // Small / medium / large.
+        let size = [0.7f32, 1.0, 1.45][layout.size.min(2) as usize];
+        let use_sides = layout.place == PanelPlace::Auto && side >= 160.0;
+        for (i, &(p, _)) in list.iter().enumerate() {
             let Some((_, view)) = &self.panel_texs[p & 3] else { continue };
             let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
@@ -1170,15 +1213,24 @@ impl Gfx {
             });
             let right = p & 1 == 1;
             let lower = p >= 2;
-            let (x, y, w, h) = if side >= 160.0 {
-                // Side bars: integer-ish scale that fits two panels per bar.
-                let s = (side / gw as f32).min(th as f32 / 2.0 / gh as f32);
+            let (x, y, w, h) = if use_sides {
+                // Side bars: two panels per bar, as big as fit (smaller when asked).
+                let s = (side / gw as f32).min(th as f32 / 2.0 / gh as f32) * size.min(1.0);
                 let (w, h) = (gw as f32 * s, gh as f32 * s);
                 let x = if right { tw as f32 - side + (side - w) / 2.0 } else { (side - w) / 2.0 };
                 let y = if lower { th as f32 / 2.0 + (th as f32 / 2.0 - h) / 2.0 } else { (th as f32 / 2.0 - h) / 2.0 };
                 (x, y, w, h)
+            } else if layout.place == PanelPlace::Bottom {
+                // A row along the bottom of the picture, in player order.
+                let n = list.len() as f32;
+                let w = (box_w / 5.0 * size).min((box_w - (n + 1.0) * box_w / 80.0) / n);
+                let h = w * gh as f32 / gw as f32;
+                let m = box_w / 80.0;
+                let row = n * w + (n - 1.0) * m;
+                let x = bx + (box_w - row) / 2.0 + i as f32 * (w + m);
+                (x, by + box_h - h - m, w, h)
             } else {
-                let w = box_w / 5.0;
+                let w = box_w / 5.0 * size;
                 let h = w * gh as f32 / gw as f32;
                 let m = box_w / 80.0;
                 let x = if right { bx + box_w - w - m } else { bx + m };

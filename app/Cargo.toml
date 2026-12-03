@@ -16,7 +16,7 @@ netplay = { path = "../crates/netplay", features = ["online"] }
 gfx = { path = "../crates/gfx" }
 png = "0.18"
 winit = "0.30"
-gilrs = { version = "0.11", default-features = false, features = ["xinput"] }
+sdl3-sys = { version = "0.7", features = ["build-from-source-static"] }
 cpal = "0.18"
 pollster = "0.4"
 wgpu = "30"

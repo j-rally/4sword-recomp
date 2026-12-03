@@ -66,13 +66,54 @@ pub struct App {
     /// The ports (players) this PC's controllers play, in controller order.
     my_ports: Vec<u8>,
     /// FSA_NAV="60:menu,70:down,80:accept": menu presses by frame drawn (UI tests).
-    nav_script: Vec<(u64, crate::input::Nav)>,
+    nav_script: Vec<(u64, NavStep)>,
+    /// The test script pressed fast-forward / holds rewind.
+    test_ff: bool,
+    test_rewind: bool,
+    /// FSA_PRESENT_SHOT: draws at which to save the presented picture.
+    present_shots: Vec<u64>,
     draws: u64,
     ui_shot: u64,
     /// Offline: a change of players waiting for the game's menus.
     pending_mask: Option<u8>,
     /// Where config.toml and the netplay key live.
     base: std::path::PathBuf,
+    rewind: crate::rewind::Rewind,
+    /// Frames until the next step back while rewind is held.
+    rewind_wait: u32,
+    fast_forward: bool,
+    /// The fast-forward button was down last frame.
+    ff_held: bool,
+    /// A short message at the bottom of the screen and when it goes.
+    flash: Option<(String, Instant)>,
+    scale: u32,
+    wide: bool,
+    panel_layout: gfx::PanelLayout,
+}
+
+const PLACES: [(&str, gfx::PanelPlace); 3] = [("auto", gfx::PanelPlace::Auto), ("corners", gfx::PanelPlace::Corners), ("bottom", gfx::PanelPlace::Bottom)];
+const SIZES: [&str; 3] = ["small", "medium", "large"];
+
+fn panel_layout(cfg: &Config) -> gfx::PanelLayout {
+    let place = PLACES.iter().find(|p| p.0.eq_ignore_ascii_case(cfg.get("video.gba_screens"))).map(|p| p.1).unwrap_or_default();
+    let size = SIZES.iter().position(|s| s.eq_ignore_ascii_case(cfg.get("video.gba_size"))).unwrap_or(1) as u8;
+    gfx::PanelLayout { place, size }
+}
+
+fn capitalise(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+/// "5 min ago" for a save slot file.
+fn age(t: std::time::SystemTime) -> String {
+    let s = t.elapsed().map(|d| d.as_secs()).unwrap_or(0);
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", s / 60),
+        3600..=86_399 => format!("{} h ago", s / 3600),
+        _ => format!("{} days ago", s / 86_400),
+    }
 }
 
 /// A controller with nothing pressed (sticks centred).
@@ -124,9 +165,25 @@ impl App {
             my_ports: (0..4).collect(),
             nav_script: std::env::var("FSA_NAV").map(|v| parse_nav(&v)).unwrap_or_default(),
             draws: 0,
+            test_ff: false,
+            test_rewind: false,
+            present_shots: {
+                let mut v: Vec<u64> = std::env::var("FSA_PRESENT_SHOT").unwrap_or_default().split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                v.sort();
+                v
+            },
             pending_mask: None,
             ui_shot: std::env::var("FSA_UI_SHOT").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
             base,
+            rewind: crate::rewind::Rewind::new(),
+            rewind_wait: 0,
+            fast_forward: false,
+            ff_held: false,
+            flash: None,
+            scale: cfg.u32("video.internal_scale", 4).clamp(1, 8),
+            // FSA_WIDE=0/1 overrides the config (tests).
+            wide: std::env::var("FSA_WIDE").map(|v| v == "1").unwrap_or_else(|_| cfg.bool("video.widescreen")),
+            panel_layout: panel_layout(&cfg),
             sys,
             cfg,
             renderer: None,
@@ -187,8 +244,10 @@ impl App {
         } else {
             wgpu::PresentMode::Immediate
         };
+        // FSA_PRESENT_SHOT needs to read the presented picture back.
+        let readback = !self.present_shots.is_empty() && caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: if readback { wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::RENDER_ATTACHMENT },
             format,
             width: size.width.max(1),
             height: size.height.max(1),
@@ -202,15 +261,112 @@ impl App {
         self.vsync_locked = locked;
         eprintln!("display {}x{} @ {hz:.2} Hz, {:?}, {}", size.width, size.height, present_mode, if locked { "one field per refresh" } else { "timed at 59.94 Hz" });
 
-        let scale = self.cfg.u32("video.internal_scale", 4).clamp(1, 8);
-        // FSA_WIDE=0/1 overrides the config (tests).
-        let wide = std::env::var("FSA_WIDE").map(|v| v == "1").unwrap_or_else(|_| self.cfg.bool("video.widescreen"));
-        gfx::set_widescreen(wide);
-        let r = Rc::new(RefCell::new(gfx::Renderer::new(device.clone(), queue, scale)));
+        gfx::set_widescreen(self.wide);
+        let r = Rc::new(RefCell::new(gfx::Renderer::new(device.clone(), queue, self.scale)));
         self.sys.hw().gx.backend = Box::new(gfx::GpuHandle(r.clone()));
         self.renderer = Some(r);
         self.gpu = Some(Gpu { window, surface, config, device });
         self.last_field = Instant::now();
+    }
+
+    /// Make a new renderer (another resolution or widescreen) and carry the game's graphics
+    /// state over to it through a save state.
+    fn rebuild_renderer(&mut self) {
+        let Some(old) = self.renderer.clone() else { return };
+        let state = self.sys.save_state();
+        let (device, queue) = {
+            let r = old.borrow();
+            (r.tc.device.clone(), r.tc.queue.clone())
+        };
+        gfx::set_widescreen(self.wide);
+        let r = Rc::new(RefCell::new(gfx::Renderer::new(device, queue, self.scale)));
+        self.sys.hw().gx.backend = Box::new(gfx::GpuHandle(r.clone()));
+        self.renderer = Some(r);
+        if let Err(e) = self.sys.load_state(state) {
+            eprintln!("couldn't carry the game over to the new renderer: {e}");
+        }
+        self.shown = None;
+    }
+
+    fn flash(&mut self, text: &str) {
+        eprintln!("[field {}] {text}", self.fields);
+        self.flash = Some((text.to_string(), Instant::now() + Duration::from_millis(1800)));
+    }
+
+    fn slot_path(&self, k: usize) -> std::path::PathBuf {
+        self.base.join("saves").join("states").join(format!("slot{}.state", k + 1))
+    }
+
+    /// The emulator functions on buttons: fast-forward and rewind (offline only).
+    /// Returns whether rewind is held (the game doesn't run on its own then).
+    fn hotkeys(&mut self) -> bool {
+        use crate::input::Hot;
+        if self.menu.open {
+            self.ff_held = self.input.hot_held(Hot::FastForward);
+            return false;
+        }
+        let ff = self.input.hot_held(Hot::FastForward);
+        let pressed = (ff && !self.ff_held) || std::mem::take(&mut self.test_ff);
+        self.ff_held = ff;
+        let rewind = self.input.hot_held(Hot::Rewind) || self.test_rewind;
+        if self.net.is_some() {
+            if pressed || rewind {
+                self.flash("Fast-forward and rewind are off in online games");
+            }
+            self.fast_forward = false;
+            return false;
+        }
+        if pressed {
+            self.fast_forward = !self.fast_forward;
+            let speed = self.cfg.u32("game.fast_forward", 3).clamp(2, 8);
+            self.flash(&if self.fast_forward { format!("Fast-forward {speed}x") } else { "Normal speed".to_string() });
+        }
+        if rewind {
+            self.fast_forward = false;
+            if self.rewind_wait == 0 {
+                match self.rewind.pop(self.fields) {
+                    Some(raw) => {
+                        if let Err(e) = self.sys.load_state(raw) {
+                            eprintln!("rewind failed: {e}");
+                        }
+                        // One field to show where we are (quietly).
+                        self.run_field_with(true);
+                        self.flash(&format!("Rewinding ({} s left)", self.rewind.available().saturating_sub(1)));
+                    }
+                    None => self.flash("Nothing to rewind yet"),
+                }
+                self.rewind_wait = 6;
+            } else {
+                self.rewind_wait -= 1;
+            }
+        } else {
+            self.rewind_wait = 0;
+        }
+        rewind
+    }
+
+    /// The window caught a button or key for the Controls menu.
+    fn bind(&mut self, i: usize, pad: Option<crate::input::Src>, key: Option<KeyCode>) {
+        let name = crate::input::BINDABLE[i].1;
+        let (section, value) = match (pad, key) {
+            (Some(s), _) => ("controller", crate::input::src_name(s).map(str::to_string)),
+            (_, Some(k)) => ("keyboard", crate::input::key_name(k)),
+            _ => return,
+        };
+        let Some(value) = value else {
+            self.say("That one can't be used: pick another.", crate::ui::RED);
+            return;
+        };
+        // Whatever used it before gets this one's old button (a swap).
+        let old = self.cfg.get(&format!("{section}.{name}")).to_string();
+        for (_, other) in crate::input::BINDABLE {
+            if other != name && self.cfg.get(&format!("{section}.{other}")).eq_ignore_ascii_case(&value) {
+                self.cfg.set(&format!("{section}.{other}"), &old);
+            }
+        }
+        self.cfg.set(&format!("{section}.{name}"), &value);
+        self.input.load_bindings(&self.cfg);
+        self.menu.capture = None;
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -247,14 +403,32 @@ impl App {
             if f > self.draws {
                 break;
             }
-            self.input.push_nav(n);
+            match n {
+                NavStep::Nav(n) => self.input.push_nav(n),
+                NavStep::FastForward => self.test_ff = true,
+                NavStep::Rewind(on) => self.test_rewind = on,
+            }
             self.nav_script.remove(0);
         }
         let navs = self.input.take_nav();
         let info = self.info();
+        let capturing = self.menu.capture;
         for a in self.menu.handle(&navs, &info) {
             self.act(a);
         }
+        // Rebinding: the first button or key pressed (the menu button and Esc cancel instead).
+        let pads = self.input.take_pressed();
+        let keys = self.input.take_keys_pressed();
+        if let (Some(i), Some(_)) = (capturing, self.menu.capture) {
+            use crate::input::Src;
+            use sdl3_sys::gamepad::{SDL_GAMEPAD_BUTTON_BACK, SDL_GAMEPAD_BUTTON_GUIDE};
+            let pad = pads.into_iter().find(|s| !matches!(s, Src::Button(b) if *b == SDL_GAMEPAD_BUTTON_BACK || *b == SDL_GAMEPAD_BUTTON_GUIDE));
+            let key = keys.into_iter().find(|k| !matches!(k, KeyCode::Escape | KeyCode::F1 | KeyCode::F11));
+            if pad.is_some() || key.is_some() {
+                self.bind(i, pad, key);
+            }
+        }
+        let rewinding = self.hotkeys();
         // While the menu is open the game gets no buttons (offline it pauses).
         let local = if self.menu.open { std::array::from_fn(|k| idle_pad(k < self.input.local_players)) } else { local };
 
@@ -305,7 +479,13 @@ impl App {
                 self.script.apply(self.fields, &mut self.sys.hw().pads);
             }
             self.my_ports = (0..4).collect();
-            self.run_field();
+            if !rewinding {
+                let n = if self.fast_forward { self.cfg.u32("game.fast_forward", 3).clamp(2, 8) } else { 1 };
+                for _ in 0..n {
+                    self.run_field_with(self.fast_forward);
+                    self.rewind.tick(&mut self.sys, self.fields);
+                }
+            }
             ran = 1;
         }
         self.prof[0] += t_run.elapsed().as_secs_f64();
@@ -318,6 +498,15 @@ impl App {
             Some(n) => n.waiting_note(&mut self.sys),
             None => self.pending_mask.map(|_| "The new number of players starts at the title screen: save, then quit to the title.".to_string()),
         };
+        if self.flash.as_ref().map(|f| f.1 < Instant::now()).unwrap_or(false) {
+            self.flash = None;
+        }
+        let bottom = match &self.flash {
+            Some((t, _)) => Some(t.clone()),
+            None if self.fast_forward => Some(format!("Fast-forward {}x", self.cfg.u32("game.fast_forward", 3).clamp(2, 8))),
+            None => bottom,
+        };
+        let info = self.info();
         let Some(r) = self.renderer.clone() else { return };
         let t_end = Instant::now();
         self.prof[1] += t_end.elapsed().as_secs_f64();
@@ -348,7 +537,7 @@ impl App {
             };
             let hw = self.sys.hw();
             let list: Vec<(usize, &[u32])> = hw.si.gba.iter().enumerate().filter(|(p, _)| mine.contains(&(*p as u8))).filter_map(|(p, l)| l.as_ref()?.emu.as_ref().map(|e| (p, &e.frame[..]))).collect();
-            gx.panels(&mut enc, vw, &view, g.config.format, g.config.width, g.config.height, &list);
+            gx.panels(&mut enc, vw, &view, g.config.format, g.config.width, g.config.height, &list, self.panel_layout);
         } else {
             drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
@@ -372,16 +561,6 @@ impl App {
             self.canvas = Canvas::new(cw, ch);
         }
         self.canvas.clear();
-        let info = {
-            let n = &self.net;
-            let note = &self.note;
-            let mut i = Info { local_players: self.input.local_players, controllers: self.input.slot_names(), ..Default::default() };
-            i.online = n.as_ref().map(online_info);
-            i.note = note.as_ref().filter(|x| x.2 > Instant::now()).map(|x| (x.0.clone(), x.1));
-            i.volume = self.audio.volume();
-            i.fullscreen = g.window.fullscreen().is_some();
-            i
-        };
         let mut drew = self.menu.open;
         self.menu.draw(&mut self.canvas, &info);
         if !self.menu.open {
@@ -396,7 +575,34 @@ impl App {
         if drew {
             gx.overlay(&mut enc, &view, g.config.format, tw, th, cw, ch, &self.canvas.px);
         }
+        // FSA_PRESENT_SHOT=draw,draw,...: save exactly what is shown (tests).
+        let shot = (self.present_shots.first() == Some(&self.draws) && g.config.usage.contains(wgpu::TextureUsages::COPY_SRC)).then(|| {
+            self.present_shots.remove(0);
+            let bpr = (tw * 4).div_ceil(256) * 256;
+            let buf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (bpr * th) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: &tex.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bpr), rows_per_image: Some(th) } },
+                wgpu::Extent3d { width: tw, height: th, depth_or_array_layers: 1 },
+            );
+            (buf, bpr)
+        });
         queue.submit([enc.finish()]);
+        if let Some((buf, bpr)) = shot {
+            let slice = buf.slice(..);
+            slice.map_async(wgpu::MapMode::Read, |_| {});
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            if let Ok(data) = slice.get_mapped_range() {
+                let bgra = matches!(g.config.format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+                let mut px = Vec::with_capacity((tw * th * 4) as usize);
+                for y in 0..th {
+                    for c in data[(y * bpr) as usize..(y * bpr + tw * 4) as usize].chunks_exact(4) {
+                        px.extend_from_slice(&if bgra { [c[2], c[1], c[0], 255] } else { [c[0], c[1], c[2], 255] });
+                    }
+                }
+                crate::write_png(&format!("dumps/present_{:05}.png", self.draws), tw, th, &px);
+            }
+        }
         g.window.pre_present_notify();
         queue.present(tex);
         drop(gx);
@@ -427,16 +633,23 @@ impl App {
 
     /// Run one field of the game, then hand its sound, rumble and picture on.
     fn run_field(&mut self) {
+        self.run_field_with(false);
+    }
+
+    /// `quiet`: no sound or rumble (fast-forward, rewind).
+    fn run_field_with(&mut self, quiet: bool) {
         let (xfb, w, h) = self.sys.run_field();
         self.fields += 1;
         {
             let hw = self.sys.hw();
             let rate = hw.io.audio_rate;
             let samples = std::mem::take(&mut hw.io.audio);
-            self.audio.push(&samples, rate);
+            if !quiet {
+                self.audio.push(&samples, rate);
+            }
             let rumble = hw.si.rumble();
             for (k, &port) in self.my_ports.iter().enumerate().take(4) {
-                self.input.set_rumble(k, rumble[port as usize & 3]);
+                self.input.set_rumble(k, rumble[port as usize & 3] && !quiet);
             }
         }
         let Some(r) = self.renderer.clone() else { return };
@@ -458,6 +671,22 @@ impl App {
     }
 
     fn info(&mut self) -> Info {
+        let binds = crate::input::BINDABLE
+            .iter()
+            .map(|(what, name)| {
+                let get = |s: &str| {
+                    let v = self.cfg.get(&format!("{s}.{name}"));
+                    if v.is_empty() { "-".to_string() } else { v.to_string() }
+                };
+                (what.to_string(), get("controller"), get("keyboard"))
+            })
+            .collect();
+        // Save slots are only read while their screen can show.
+        let slots = if self.menu.open {
+            (0..crate::ui::SLOTS).map(|k| std::fs::metadata(self.slot_path(k)).and_then(|m| m.modified()).map(|t| format!("saved {}", age(t))).unwrap_or_default()).collect()
+        } else {
+            Vec::new()
+        };
         Info {
             online: self.net.as_ref().map(online_info),
             local_players: self.input.local_players,
@@ -465,6 +694,14 @@ impl App {
             volume: self.audio.volume(),
             fullscreen: self.gpu.as_ref().map(|g| g.window.fullscreen().is_some()).unwrap_or(false),
             note: self.note.as_ref().filter(|x| x.2 > Instant::now()).map(|x| (x.0.clone(), x.1)),
+            binds,
+            scale: self.scale,
+            wide: self.wide,
+            gba_layout: capitalise(PLACES.iter().find(|p| p.1 == self.panel_layout.place).map(|p| p.0).unwrap_or("auto")),
+            gba_size: capitalise(SIZES[self.panel_layout.size.min(2) as usize]),
+            ff_speed: self.cfg.u32("game.fast_forward", 3).clamp(2, 8),
+            slots,
+            rewind_secs: self.rewind.available(),
         }
     }
 
@@ -495,6 +732,8 @@ impl App {
                 match Net::join(&mut self.sys, &name, local, &code) {
                     Ok(n) => {
                         self.net = Some(n);
+                        self.rewind.clear();
+                        self.fast_forward = false;
                         self.end_shown = false;
                         self.note = None;
                     }
@@ -545,6 +784,73 @@ impl App {
                 self.cfg.set("audio.volume", &format!("{v:.1}"));
             }
             Action::Quit => self.quit = true,
+            Action::SaveState(k) => {
+                let path = self.slot_path(k);
+                let data = crate::write_state_file(&mut self.sys, self.fields as u32);
+                let ok = path.parent().map(|d| std::fs::create_dir_all(d).is_ok()).unwrap_or(false) && std::fs::write(&path, data).is_ok();
+                if ok {
+                    self.say(&format!("Saved to slot {}.", k + 1), crate::ui::GREEN);
+                } else {
+                    self.say(&format!("Couldn't write {}.", path.display()), crate::ui::RED);
+                }
+            }
+            Action::LoadState(k) => {
+                if self.net.is_some() {
+                    self.say("Save states can't be loaded in an online game.", crate::ui::GOLD);
+                    return;
+                }
+                let Ok(data) = std::fs::read(self.slot_path(k)) else {
+                    self.say(&format!("Slot {} is empty.", k + 1), crate::ui::GOLD);
+                    return;
+                };
+                match crate::read_state_file(&mut self.sys, &data) {
+                    Ok(_) => {
+                        self.menu.close();
+                        self.fast_forward = false;
+                        self.flash(&format!("Loaded slot {}", k + 1));
+                    }
+                    Err(e) => self.say(&format!("Couldn't load slot {}: {e}", k + 1), crate::ui::RED),
+                }
+            }
+            Action::StartBind(_) => {
+                self.input.take_pressed();
+                self.input.take_keys_pressed();
+            }
+            Action::ResetControls => {
+                let defaults = Config::defaults();
+                for (_, name) in crate::input::BINDABLE {
+                    for s in ["controller", "keyboard"] {
+                        let k = format!("{s}.{name}");
+                        self.cfg.set(&k, defaults.get(&k));
+                    }
+                }
+                self.input.load_bindings(&self.cfg);
+                self.say("Controls are back to the defaults.", crate::ui::GREEN);
+            }
+            Action::Scale(s) => {
+                if s != self.scale {
+                    self.scale = s;
+                    self.cfg.set("video.internal_scale", &s.to_string());
+                    self.rebuild_renderer();
+                }
+            }
+            Action::Widescreen => {
+                self.wide = !self.wide;
+                self.cfg.set("video.widescreen", if self.wide { "true" } else { "false" });
+                self.rebuild_renderer();
+            }
+            Action::GbaLayout(d) => {
+                let i = PLACES.iter().position(|p| p.1 == self.panel_layout.place).unwrap_or(0) as i32;
+                let i = (i + d).rem_euclid(PLACES.len() as i32) as usize;
+                self.panel_layout.place = PLACES[i].1;
+                self.cfg.set("video.gba_screens", PLACES[i].0);
+            }
+            Action::GbaSize(d) => {
+                let i = (self.panel_layout.size as i32 + d).rem_euclid(SIZES.len() as i32) as usize;
+                self.panel_layout.size = i as u8;
+                self.cfg.set("video.gba_size", SIZES[i]);
+            }
+            Action::FastForwardSpeed(s) => self.cfg.set("game.fast_forward", &s.to_string()),
         }
     }
 
@@ -586,6 +892,7 @@ impl ApplicationHandler for App {
                 if let PhysicalKey::Code(k) = event.physical_key {
                     let down = event.state == ElementState::Pressed;
                     if down && !event.repeat {
+                        self.input.key_down(k);
                         match k {
                             KeyCode::F11 => self.toggle_fullscreen(),
                             KeyCode::Enter if self.mods.alt_key() => {
@@ -632,20 +939,33 @@ impl ApplicationHandler for App {
     }
 }
 
-fn parse_nav(s: &str) -> Vec<(u64, crate::input::Nav)> {
+/// A step of an FSA_NAV test script.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NavStep {
+    Nav(crate::input::Nav),
+    /// Press the fast-forward button.
+    FastForward,
+    /// Start / stop holding rewind.
+    Rewind(bool),
+}
+
+fn parse_nav(s: &str) -> Vec<(u64, NavStep)> {
     use crate::input::Nav;
-    let mut v: Vec<(u64, Nav)> = s
+    let mut v: Vec<(u64, NavStep)> = s
         .split(',')
         .filter_map(|it| {
             let (f, k) = it.split_once(':')?;
             let n = match k.trim() {
-                "up" => Nav::Up,
-                "down" => Nav::Down,
-                "left" => Nav::Left,
-                "right" => Nav::Right,
-                "accept" | "a" => Nav::Accept,
-                "back" | "b" => Nav::Back,
-                "menu" => Nav::Menu,
+                "up" => NavStep::Nav(Nav::Up),
+                "down" => NavStep::Nav(Nav::Down),
+                "left" => NavStep::Nav(Nav::Left),
+                "right" => NavStep::Nav(Nav::Right),
+                "accept" | "a" => NavStep::Nav(Nav::Accept),
+                "back" | "b" => NavStep::Nav(Nav::Back),
+                "menu" => NavStep::Nav(Nav::Menu),
+                "ff" => NavStep::FastForward,
+                "rw+" => NavStep::Rewind(true),
+                "rw-" => NavStep::Rewind(false),
                 _ => return None,
             };
             Some((f.trim().parse().ok()?, n))

@@ -5,6 +5,7 @@ mod hprof;
 mod config;
 mod input;
 mod net;
+mod rewind;
 mod setup;
 mod ui;
 mod window;

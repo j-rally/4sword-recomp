@@ -51,6 +51,9 @@ pub struct ScreenSetup {
     /// Scissor offset (BP 0x59) in pixels, already doubled.
     pub off_x: f32,
     pub off_y: f32,
+    /// Widescreen: native pixels the field (world) draws move left by, so the wider view stays
+    /// on the area's map instead of showing what lies beyond its edge.
+    pub pan: f32,
 }
 
 impl Xf {
@@ -69,10 +72,10 @@ impl Xf {
         }
     }
 
-    fn reg(&self, a: usize) -> u32 {
+    pub(crate) fn reg(&self, a: usize) -> u32 {
         self.regs[(a - 0x1000) & 0xFF]
     }
-    fn regf(&self, a: usize) -> f32 {
+    pub(crate) fn regf(&self, a: usize) -> f32 {
         f(self.reg(a))
     }
 
@@ -107,8 +110,9 @@ impl Xf {
         (self.reg(0x103F) & 15).min(8)
     }
 
-    /// Transform a batch of vertices into clip space for an EFB of 640x528.
-    pub fn transform(&self, verts: &[InVertex], scr: &ScreenSetup, out: &mut Vec<OutVertex>) {
+    /// Transform a batch of vertices into clip space for an EFB of 640x528. Returns the draw's
+    /// horizontal extent in native pixels when it is a field (world) draw.
+    pub fn transform(&self, verts: &[InVertex], scr: &ScreenSetup, out: &mut Vec<OutVertex>) -> Option<(f32, f32)> {
         // Projection
         let p: [f32; 6] = std::array::from_fn(|i| self.regf(0x1020 + i));
         let ortho = self.reg(0x1026) != 0;
@@ -126,6 +130,10 @@ impl Xf {
         // Widescreen: native x maps into a target `pad` pixels wider on each side.
         let pad = crate::wide_pad() as f32;
         let half_w = crate::efb_w_total() as f32 / 2.0;
+        // The field is drawn with a centred orthographic projection; the HUD, menus and
+        // full-screen effects with one of the screen's own size (2/608 wide, from the corner).
+        let world = ortho && p[1] == 0.0 && p[3] == 0.0 && (p[0] - 2.0 / crate::SCREEN_W as f32).abs() > 1e-5;
+        let shift = if world { pad - scr.pan } else { pad };
         let first = out.len();
         let (mut min_sx, mut max_sx) = (f32::MAX, f32::MIN);
         for v in verts {
@@ -143,7 +151,7 @@ impl Xf {
             let depth = (fz + zr * cz * iw) / 16_777_216.0;
             min_sx = min_sx.min(sx);
             max_sx = max_sx.max(sx);
-            let nx = (sx + pad) / half_w - 1.0;
+            let nx = (sx + shift) / half_w - 1.0;
             let ny = 1.0 - sy / 264.0;
             let mut o = OutVertex { pos: [nx * cw, ny * cw, depth * cw, cw], ..Default::default() };
 
@@ -169,10 +177,11 @@ impl Xf {
         let sw = crate::SCREEN_W as f32;
         if pad > 0.0 && ortho && min_sx.abs() <= 2.0 && max_sx >= sw - 2.0 && max_sx <= 642.0 {
             for o in &mut out[first..] {
-                let sx = (o.pos[0] / o.pos[3] + 1.0) * half_w - pad;
+                let sx = (o.pos[0] / o.pos[3] + 1.0) * half_w - shift;
                 o.pos[0] = (sx / (sw / 2.0) - 1.0) * o.pos[3];
             }
         }
+        (world && !verts.is_empty()).then_some((min_sx, max_sx))
     }
 
     fn light_channel(&self, ch: usize, v: &InVertex, pos: [f32; 3], nrm: [f32; 3]) -> [f32; 4] {

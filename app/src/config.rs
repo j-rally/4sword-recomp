@@ -7,12 +7,15 @@ pub const DEFAULT: &str = r#"# Four Swords Adventures - settings
 
 [game]
 disc = ""                # your disc image (empty: look next to the program, else ask)
+fast_forward = 3         # fast-forward speed (2-8 x)
 
 [video]
 fullscreen = false       # borderless fullscreen (F11 or Alt+Enter toggles)
 internal_scale = 4       # render at N x 640x528 (4 = 2560x2112, supersampled to your screen)
 widescreen = false       # experimental 16:9 (more world at the sides; map edges can show gaps)
 vsync = true
+gba_screens = "auto"     # where Game Boy Advance screens go: auto (beside the picture if there's room), corners, bottom
+gba_size = "medium"      # small, medium, large
 
 [audio]
 volume = 1.0
@@ -24,8 +27,10 @@ local = 1                # players on this PC, each with their own controller (1
 name = ""                # your name in online games (empty: your Windows user name)
 
 [controller]
-# GameCube button = Xbox controller button.
-# Xbox names: A B X Y LB RB LT RT Back Start LS RS DPadUp DPadDown DPadLeft DPadRight
+# GameCube button = controller button (or change them in the menu: Controls).
+# Names are the Xbox ones, by position: A = bottom face button (Cross on PlayStation, B on
+# Switch), B = right, X = left, Y = top. Also LB RB LT RT Back Start LS RS DPadUp DPadDown
+# DPadLeft DPadRight. GameCube controllers on an adapter always play as themselves.
 A = "A"
 B = "B"
 X = "X"
@@ -34,6 +39,8 @@ Z = "RB"
 Start = "Start"
 L = "LT"
 R = "RT"
+fast_forward = "RS"      # press to switch fast-forward on/off (offline)
+rewind = "LB"            # hold to go back in time (offline)
 deadzone = 0.12
 rumble = true
 
@@ -47,6 +54,8 @@ Z = "Space"
 Start = "Enter"
 L = "Q"
 R = "E"
+fast_forward = "Tab"
+rewind = "Backspace"
 "#;
 
 pub struct Config {
@@ -67,6 +76,11 @@ impl Config {
         c.v.extend(Config::parse(&text).v);
         c.path = Some(path.to_path_buf());
         c
+    }
+
+    /// The default settings (not tied to a file).
+    pub fn defaults() -> Config {
+        Config::parse(DEFAULT)
     }
 
     fn parse(text: &str) -> Config {

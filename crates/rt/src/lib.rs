@@ -310,8 +310,13 @@ impl System {
 
     /// Serialize the whole machine. Only valid between fields (after `run_field` returns).
     pub fn save_state(&mut self) -> Vec<u8> {
+        self.save_state_into(Vec::with_capacity(64 << 20))
+    }
+
+    /// `save_state` into a reused buffer (rewind takes one every second).
+    pub fn save_state_into(&mut self, buf: Vec<u8>) -> Vec<u8> {
         self.cpu.flush_gather();
-        let mut s = snap::Snap::saver();
+        let mut s = snap::Snap::saver_into(buf);
         s.version = STATE_VERSION;
         let mut hdr = *STATE_MAGIC;
         s.bytes(&mut hdr);
