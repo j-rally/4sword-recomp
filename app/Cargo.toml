@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 snap = { path = "../crates/snap" }
+zstd = "0.13"
 disc = { path = "../crates/disc" }
 cpu = { path = "../crates/cpu" }
 hw = { path = "../crates/hw" }

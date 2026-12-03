@@ -74,6 +74,9 @@ pub struct HostIo {
     pub audio_rate: u32,
 }
 
+/// Guest pc and lr (pc << 32 | lr) at the last write-gather burst: tags draws in debug logs.
+pub static GATHER_PC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub struct Hw {
     pub pi_intsr: u32,
     pub pi_intmr: u32,
@@ -197,6 +200,7 @@ impl Hw {
 
     /// Gather-pipe write (0xCC008000): bytes go to the PI FIFO in RAM and on to the GPU.
     fn gather_write(&mut self, c: &mut Cpu, data: &[u8]) {
+        GATHER_PC.store((c.pc as u64) << 32 | c.lr as u64, std::sync::atomic::Ordering::Relaxed);
         // Copy into the PI FIFO in RAM in runs up to the wrap point.
         let mut rest = data;
         while !rest.is_empty() {

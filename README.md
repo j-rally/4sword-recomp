@@ -81,12 +81,14 @@ settings. Saves go to `saves\MemoryCardA.raw` next to the program.
 All bindings and the stick deadzone can be changed in `config.toml`. Rumble is passed through.
 F11 or Alt+Enter toggles borderless fullscreen; the game starts in a window.
 
-### Widescreen
+### Widescreen (experimental)
 
-The game is shown in 16:9 by default (`widescreen = true` under `[video]` in `config.toml`; set it to
-`false` for the original 4:3 picture). The renderer draws the game's 608x448 picture 796 pixels wide,
-so you see more of the world at the sides, while menus, text and the HUD keep their original
-positions and fades and full-screen effects stretch to the new edges.
+Set `widescreen = true` under `[video]` in `config.toml` for a 16:9 picture. The renderer draws the
+game's 608x448 picture 796 pixels wide, so you see more of the world at the sides. Menus, text, the
+HUD and the Game Boy Advance overlay keep their original positions, and fades stretch to the new
+edges. Cutscenes and menus look right. In the field, the game only streams in the map tiles that a
+4:3 screen needs, so the extra strip (mostly on the right) often shows the background instead of the
+map. Fixing that needs a patch to the game's tile streaming, so widescreen is off by default.
 
 ## Current status
 
@@ -102,6 +104,10 @@ Playable single-player, with no known emulation bugs at the time of writing.
 - A steady 60 frames per second with no audio underruns in the heaviest scenes tested.
 - Deterministic runs: 6,000-frame RAM/register hashes reproduce exactly, and the recompiled code
   matched the interpreter bit for bit for about 17,000 frames.
+
+**Partly working**
+- Widescreen: correct in cutscenes and menus. In the field, map tiles are missing at the sides
+  (see above).
 
 **Not yet verified**
 - The rest of Level 1 (waterfall caves, boss) and Levels 2–8.

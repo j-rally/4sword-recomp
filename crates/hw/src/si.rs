@@ -38,6 +38,15 @@ fn log_rumble() -> bool {
     *ON.get_or_init(|| std::env::var_os("FSA_LOG_RUMBLE").is_some())
 }
 
+/// FSA_FAKE_GBA="1,2": ports (0-based) that answer as a Game Boy Advance (research only).
+fn fake_gba(ch: usize) -> bool {
+    static P: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let m = *P.get_or_init(|| {
+        std::env::var("FSA_FAKE_GBA").map(|v| v.split(',').filter_map(|x| x.trim().parse::<u8>().ok()).fold(0, |m, p| m | 1 << p)).unwrap_or(0)
+    });
+    m & (1 << ch) != 0
+}
+
 pub fn pad_words(p: &PadState) -> (u32, u32) {
     let b = p.buttons;
     let hi = (((b >> 8) & 0x1F) as u32) << 24 | ((0x80 | (b & 0x7F)) as u32) << 16 | (p.stick_x as u32) << 8 | p.stick_y as u32;
@@ -156,10 +165,21 @@ impl Si {
     fn transfer(&mut self, c: &mut Cpu, pads: &[PadState; 4]) {
         let ch = ((self.comcsr >> 1) & 3) as usize;
         let out_len = match (self.comcsr >> 16) & 0x7F { 0 => 128, n => n as usize };
-        let _ = out_len;
         let cmd = self.buf[0];
         let p = &pads[ch];
-        let reply: Option<Vec<u8>> = if !p.connected {
+        let reply: Option<Vec<u8>> = if fake_gba(ch) {
+            // Research: answer as a Game Boy Advance (JOY BUS) and log what the game sends.
+            let r = match cmd {
+                0x00 | 0xFF => vec![0x00, 0x04, 0x00],
+                0x14 => vec![0, 0, 0, 0, 0x00],
+                0x15 => vec![0x00],
+                _ => vec![0x00],
+            };
+            if log_si() || true {
+                eprintln!("[gba{ch}] cmd {:02X} out {:02X?}", cmd, &self.buf[..out_len.min(8)]);
+            }
+            Some(r)
+        } else if !p.connected {
             None
         } else {
             match cmd {

@@ -62,6 +62,14 @@ fn main() {
                 }
                 return;
             }
+            // --state-raw IN OUT: decompress a save state file (research tools read RAM from it).
+            "--state-raw" => {
+                let (i, o) = (args.next().expect("IN"), args.next().expect("OUT"));
+                let d = std::fs::read(&i).expect("read");
+                let raw = zstd::stream::decode_all(&d[8..]).expect("not a save state file");
+                std::fs::write(o, raw).expect("write");
+                return;
+            }
             "--disc" => disc_path = args.next().map(PathBuf::from),
             other => disc_path = Some(PathBuf::from(other)),
         }
@@ -145,6 +153,11 @@ fn main() {
     let script = std::env::var("FSA_INPUT").map(|s| parse_input_script(&s)).unwrap_or_default();
     // Like the window (which always reports pad 1), a controller is plugged in from boot.
     sys.hw().pads[0] = hw::PadState { connected: true, ..hw::PadState::default() };
+    // FSA_PADS=N: N standard controllers plugged in (research and multiplayer tests).
+    let npads: usize = std::env::var("FSA_PADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    for p in 1..npads.min(4) {
+        sys.hw().pads[p] = hw::PadState { connected: true, ..hw::PadState::default() };
+    }
     let mut start = 0u32;
     if let Some(p) = &load_from {
         let data = std::fs::read(p).expect("read save state");

@@ -566,8 +566,9 @@ impl Renderer {
                 st += &format!(" [{i}: {tex} c{:06X} a{:06X}]", r.bp[0xC0 + 2 * i] & 0xFF_FFFF, r.bp[0xC1 + 2 * i] & 0xFF_FFFF);
             }
             let c0 = outv.first().map(|v| v.col0).unwrap_or_default();
-            eprintln!("[draw] p{prim:02X} n{} box {},{}-{},{} cm0 {:06X} cm1 {:06X} z {:02X} at {:06X} col0 {:?} k {:06X}/{:06X} creg {:06X?}{st}",
-                outv.len(), to(x0, 608.0), to(-y1, 448.0), to(x1, 608.0), to(-y0, 448.0), r.bp[0x41] & 0xFF_FFFF, r.bp[0x42] & 0xFF_FFFF,
+            let g = hw::GATHER_PC.load(std::sync::atomic::Ordering::Relaxed);
+            eprintln!("[draw] pc {:08X} lr {:08X} p{prim:02X} n{} box {},{}-{},{} cm0 {:06X} cm1 {:06X} z {:02X} at {:06X} col0 {:?} k {:06X}/{:06X} creg {:06X?}{st}",
+                g >> 32, g as u32, outv.len(), to(x0, 608.0), to(-y1, 448.0), to(x1, 608.0), to(-y0, 448.0), r.bp[0x41] & 0xFF_FFFF, r.bp[0x42] & 0xFF_FFFF,
                 r.bp[0x40] & 0x1F, r.bp[0xF3] & 0xFF_FFFF, c0, r.kreg_raw[0], r.kreg_raw[1], &r.creg_raw[..]);
     }
 
