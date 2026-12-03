@@ -427,7 +427,7 @@ impl Session {
         match m {
             Msg::Hello { proto, fingerprint, name, local } => {
                 let reject = if proto != wire::PROTOCOL {
-                    Some("Different version of the game program: everyone needs the same build.".to_string())
+                    Some("Your game is a different version from the host's: everyone needs the same copy of the program (ask the host to send it).".to_string())
                 } else if fingerprint != self.cfg.fingerprint {
                     Some("Your game build differs from the host's: everyone needs the same build and disc.".to_string())
                 } else {

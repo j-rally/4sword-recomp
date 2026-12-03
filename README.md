@@ -19,8 +19,11 @@ executable and your saves stay local and are git-ignored.
 | `crates/hw` | The console hardware at register level: interrupts, video timing, controllers, disc drive, memory card, audio streaming and the GX command FIFO. The game's own SDK code runs unchanged. |
 | `crates/gfx` | GX graphics on `wgpu` (Direct3D 12 / Vulkan / Metal): vertex loading, transform and lighting, TEV shaders generated as WGSL, all texture formats, EFB copies, and rendering at a multiple of the native resolution. Drawing runs on its own thread. |
 | `crates/dsp`, `crates/dsp_code` | The audio DSP, running the game's own microcode. `dsp_code` optionally holds handlers specialised to that microcode (generated locally, never committed). |
+| `crates/gba` | A built-in Game Boy Advance (ARM7 interpreter, video, link port) that runs the client program the game uploads, one per player. |
+| `crates/netplay` | Online play: lockstep sessions with a host, the wire protocol, and the iroh transport (invite codes, hole punching, relays). |
+| `crates/snap` | Save-state serialisation, used to send the game to players who join. |
 | `crates/rt` | Boots the system: loads the DOL, sets up low memory and ties CPU, hardware and timing together. |
-| `app` | The `fsa` program: window, frame pacing, audio output (`cpal`), controller input (`gilrs`), config and saves. |
+| `app` | The `fsa` program: window, in-game menu, frame pacing, audio output (`cpal`), controller input (`gilrs`), online play, config and saves. |
 
 Timing is deterministic: each recompiled block advances a cycle counter, and interrupts, video retrace
 and audio fire at exact guest times.
@@ -81,6 +84,49 @@ settings. Saves go to `saves\MemoryCardA.raw` next to the program.
 All bindings and the stick deadzone can be changed in `config.toml`. Rumble is passed through.
 F11 or Alt+Enter toggles borderless fullscreen; the game starts in a window.
 
+The **menu** opens with the controller's Back (View) button or Esc: Play online, Players on this PC,
+Fullscreen, Volume and Quit. It's driven by the D-pad or stick, A to choose and B to go back.
+
+## Multiplayer
+
+Up to four players, each with their own Link and their own Game Boy Advance screen, in any mix of
+players on one PC and online.
+
+**On one PC:** Menu → *Players on this PC* (1–4), one controller each. Each player's GBA screen is
+drawn in a corner of the window.
+
+**Online:** one person hosts, and the others join with an invite code. No port forwarding and no
+server to run.
+1. The host: Menu → *Play online* → *Host a game*. The invite code goes on the clipboard (it's also
+   shown in the menu). Send it to your friends.
+2. Everyone else: copy the code, then Menu → *Play online* → *Join a game*. The host's game arrives in
+   a few seconds.
+3. Start the adventure together from the title screen.
+
+Everyone must run the identical program: the host refuses a different build. `tools/package.sh`
+builds `dist/FourSwords.zip` with the program and a plain-language guide
+([docs/PLAYING.txt](docs/PLAYING.txt)). The program contains code translated from the game, so share
+it only privately, with people who own the game; each player needs their own disc image.
+
+How it works:
+- **The GBAs.** The original game needs a Game Boy Advance per player in multiplayer. Each PC runs
+  every player's GBA on the built-in emulator, with the client program the game uploads, and shows
+  only its own players' screens.
+- **Lockstep.** Every PC runs the whole game; only controller input crosses the network. The host
+  merges everyone's input into one record per frame, and every PC runs exactly those records, so all
+  machines stay identical. The input delay adapts to the ping: two frames on a good connection.
+- **Checks.** Every two seconds each guest's machine hash is compared with the host's. If they ever
+  differ, the host sends its game again and play continues.
+- **Joining and leaving.** A joining player gets the host's game as a save state, so they can join
+  late. If a connection drops, play goes on and that player can rejoin into the same slot.
+- **When new players get a Link.** The game only takes a change in the number of players in its
+  menus: plugging in a GBA mid-adventure makes it return to the title screen. So a player who joins
+  mid-adventure watches until the host is back at the title screen.
+- **Saves.** The host's memory card is the one that counts; a guest never writes to their own.
+- **Network.** [iroh](https://iroh.computer) (QUIC) connects by key rather than IP, punches through
+  home routers, and falls back to public relays. Traffic is encrypted end to end. The invite code is
+  the host's public key, kept in `netplay_key.bin`, so it stays the same between sessions.
+
 ### Widescreen (experimental)
 
 Set `widescreen = true` under `[video]` in `config.toml` for a 16:9 picture. The renderer draws the
@@ -114,8 +160,11 @@ Playable single-player, with no known emulation bugs at the time of writing.
 - Stick feel and rumble on a physical Xbox controller (tested with a virtual pad).
 - Platforms other than Windows.
 
-**Not supported**
-- Multiplayer. The original needs a Game Boy Advance per player; this would need GBA link emulation.
+**Multiplayer**
+- 2–4 players on one PC and online, with per-player GBA screens. Tested with real-game sessions
+  between processes over iroh (thousands of frames, every hash matching), late joins and rejoins,
+  joins at the title screen and mid-adventure, and 4 players.
+- Shadow Battle hasn't been tried.
 
 ## Development tools
 
@@ -127,6 +176,10 @@ Playable single-player, with no known emulation bugs at the time of writing.
   and logging every input to `dumps/play_log.txt`.
 - `tools/vpad.py` drives a virtual Xbox 360 pad (ViGEmBus) and logs rumble.
 - `FSA_CARD=path` uses a scratch memory card file instead of the real save.
+- `--host` / `--join CODE` with `--headless N` run a headless online session, printing hashes to
+  compare (`FSA_NET_WAIT`, `FSA_NET_LOCAL`, `FSA_NET_NAME`).
+- `FSA_NAV="frame:menu,frame:down,..."` drives the menu; `FSA_UI_SHOT=N` saves the overlay to PNG.
+- `cargo test -p netplay` runs sessions of 2–4 players over a simulated lossy network.
 
 ## Legal
 

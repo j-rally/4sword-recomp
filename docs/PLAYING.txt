@@ -1,0 +1,70 @@
+FOUR SWORDS ADVENTURES - PC version with online play
+=====================================================
+
+WHAT YOU NEED
+- A Windows 10 or 11 PC (64-bit) with a CPU from 2013 or newer and a graphics card
+  that does Vulkan or DirectX 12 (almost any gaming PC or laptop from the last ~8 years).
+- An Xbox controller (wired or wireless) is best. A keyboard works too.
+- Your own disc image of The Legend of Zelda: Four Swords Adventures (USA, GameCube).
+  It is NOT included. Dump your own disc (a Wii with homebrew can do it). The file ends
+  in .iso, .gcm or .ciso.
+
+SETTING UP (once)
+1. Unzip this folder anywhere you like (Desktop, Documents...). Not Program Files.
+2. Double-click FourSwords.exe.
+   - If Windows says "Windows protected your PC", click "More info", then "Run anyway".
+     (The program isn't signed by a company; that's all the warning means.)
+   - If Windows Firewall asks about network access, click Allow. Online play still
+     works if you don't, but the connection may be slower.
+3. The first time, it asks you to pick your disc image. It remembers it after that.
+   (Or put the disc image in this folder and it is found by itself.)
+
+CONTROLS
+- Xbox controller: plays like a GameCube controller (A, B, X, Y, LT = L, RT = R,
+  RB = Z, Start). Back (View) button opens the menu.
+- Keyboard: arrows move, X = A, Z = B, C = X, V = Y, Space = Z, Q = L, E = R,
+  Enter = Start, Esc opens the menu. F11 or Alt+Enter = fullscreen.
+
+THE MENU (Back/View button or Esc)
+- Play online: host a game or join one.
+- Players on this PC: how many people play on this PC, each with their own controller.
+- Fullscreen, Volume, Quit.
+
+PLAYING ONLINE TOGETHER
+Everyone must use the exact same copy of this program (the same zip). If someone gets
+"Your game is a different version", send them the zip again.
+
+The host (one person):
+1. Start the game and stay on the title screen.
+2. Menu -> Play online -> Host a game.
+3. The invite code is copied for you. Paste it to everyone in a text or chat.
+   (It's also shown in the menu; "Copy invite code" copies it again.)
+
+Everyone else:
+1. Copy the invite code the host sent you.
+2. Start the game, Menu -> Play online -> Join a game (paste code).
+3. You'll see the host's game in a few seconds.
+
+Then, with everyone in, the host presses Start and picks Hyrulean Adventure. Choose a
+file and the number of players. Everyone plays their own Link with their own controller,
+and each person's Game Boy Advance screen (inside houses, caves...) shows on their own PC.
+
+Good to know:
+- Join at the title screen. If someone joins in the middle of a level, they watch until
+  the host saves and goes back to the title screen; then they get their own Link.
+- Mixing is fine: e.g. two people on the host's PC (Players on this PC: 2) plus two
+  people online.
+- The game is saved on the HOST's PC. When you join someone, your own save files are
+  not touched.
+- If someone's connection drops, the game keeps going without them. They can rejoin with
+  the same code and take their Link back.
+- If the game says it's waiting for someone, their connection is stuck. It continues by
+  itself when they're back; after a few seconds it leaves them out.
+- The host's invite code stays the same every time, so you can reuse it.
+
+IF SOMETHING GOES WRONG
+- "That isn't the right disc image": it must be the USA version (game ID G4SE01).
+- If the program closes with an error, a file called crash.log is left in this folder.
+  Send it to whoever gave you the game.
+- Settings live in config.toml in this folder (open it with Notepad). Delete it to get
+  the defaults back. Saves are in the saves folder.
