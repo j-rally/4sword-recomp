@@ -234,7 +234,7 @@ impl Hw {
             EV_VI_LINE => {
                 if let Some(f) = self.vi.line(c) {
                     self.io.field_ready = Some(f);
-                    self.si.vi_field(&self.pads);
+                    self.si.vi_field(&self.pads, c.now());
                 }
             }
             EV_DI_DONE => self.di.complete(c, param),

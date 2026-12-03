@@ -83,7 +83,11 @@ impl Si {
     }
 
     /// Called at the start of each video field: polling latches fresh input.
-    pub fn vi_field(&mut self, pads: &[PadState; 4]) {
+    pub fn vi_field(&mut self, pads: &[PadState; 4], gc_now: u64) {
+        let now = crate::gba::gba_time(gc_now);
+        for g in self.gba.iter_mut().flatten() {
+            g.tick(now);
+        }
         for ch in 0..4 {
             let en = self.poll & (0x80 >> ch) != 0;
             if !en {
@@ -179,7 +183,7 @@ impl Si {
             }
             let link = self.gba[ch].get_or_insert_with(|| crate::gba::GbaLink::new(ch));
             link.client.keys = crate::gba::keys_from_pad(p);
-            Some(link.command(&self.buf[..out_len.min(128)]))
+            Some(link.command_at(&self.buf[..out_len.min(128)], crate::gba::gba_time(c.now())))
         } else if !p.connected {
             None
         } else {

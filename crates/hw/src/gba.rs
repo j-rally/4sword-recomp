@@ -63,9 +63,24 @@ pub struct GbaLink {
     pub log: bool,
     /// Words sent by the game after boot (for protocol research).
     pub trace: Vec<String>,
-    /// The running client program's link state.
+    /// The running client program's link state (used when the client is not emulated).
     pub client: Client,
+    /// The uploaded client program, running on the built-in GBA (the default after boot).
+    pub emu: Option<Box<gba::Gba>>,
+    /// Host time (GBA cycles) when the client started.
+    emu_base: u64,
+    /// Host time (GBA cycles) of the latest command or tick.
+    now: u64,
 }
+
+/// GameCube CPU cycles to GBA cycles.
+pub fn gba_time(gc_cycles: u64) -> u64 {
+    (gc_cycles as u128 * gba::CLOCK as u128 / cpu::CPU_HZ as u128) as u64
+}
+
+/// After each link command the GBA runs this far ahead, so its interrupt handler has answered
+/// before the game's next command (as on hardware, where the GBA reacts within microseconds).
+const REACT: u64 = 4096;
 
 /// Packet lengths in words (header included), by header bits 25..24.
 const PKT_LEN: [usize; 4] = [26, 24, 16, 12];
@@ -118,6 +133,10 @@ pub fn keys_from_pad(p: &crate::PadState) -> u16 {
     k
 }
 
+fn shot_every() -> Option<u64> {
+    std::env::var("FSA_GBA_SHOT").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0)
+}
+
 /// The reply word's CRC: CRC-8, polynomial 0xCD, MSB first, init 0.
 pub fn crc8(data: &[u8]) -> u8 {
     let mut c = 0u8;
@@ -145,6 +164,9 @@ impl GbaLink {
             log: std::env::var_os("FSA_LOG_GBA").is_some(),
             trace: Vec::new(),
             client: Client::default(),
+            emu: None,
+            emu_base: 0,
+            now: 0,
         };
         g.restart();
         g
@@ -179,6 +201,40 @@ impl GbaLink {
     fn take_recv(&mut self) -> u32 {
         self.joystat &= !JOYSTAT_RECV;
         self.recv_buf
+    }
+
+    /// One JOY BUS command: `out` is the command byte and its payload. Returns the reply.
+    /// Advance the emulated client to host time `now` (GBA cycles).
+    pub fn tick(&mut self, now: u64) {
+        self.now = self.now.max(now);
+        if let Some(e) = &mut self.emu {
+            let before = e.frames;
+            e.run_to(self.now - self.emu_base);
+            if let Some(every) = shot_every() {
+                if e.frames / every != before / every {
+                    let _ = std::fs::create_dir_all("dumps");
+                    let _ = std::fs::write(format!("dumps/gba{}_{:06}.ppm", self.port, e.frames), e.frame_ppm());
+                }
+            }
+        }
+    }
+
+    /// One JOY BUS command at host time `now` (GBA cycles).
+    pub fn command_at(&mut self, out: &[u8], now: u64) -> Vec<u8> {
+        self.tick(now);
+        if self.boot == Boot::Running {
+            if let Some(e) = &mut self.emu {
+                e.bus.keys = self.client.keys;
+                let r = e.joy(out);
+                let t = e.cycles + REACT;
+                e.run_to(t);
+                if self.log {
+                    eprintln!("[gba{}] cmd {:02X} {:02X?} -> {:02X?}", self.port, out[0], &out[1..out.len().min(5)], r);
+                }
+                return r;
+            }
+        }
+        self.command(out)
     }
 
     /// One JOY BUS command: `out` is the command byte and its payload. Returns the reply.
@@ -295,6 +351,15 @@ impl GbaLink {
                 self.write_send(0);
                 if self.log {
                     eprintln!("[gba{}] client program started", self.port);
+                }
+                if std::env::var_os("FSA_GBA_LINK_ONLY").is_none() {
+                    // The BIOS records how the program was downloaded: boot mode 1 = JOY BUS.
+                    let mut img = self.program();
+                    if img.len() > 0xC4 {
+                        img[0xC4] = 1;
+                    }
+                    self.emu = Some(Box::new(gba::Gba::boot(&img)));
+                    self.emu_base = self.now;
                 }
             }
             Boot::Running => self.client_recv(),
@@ -540,6 +605,15 @@ impl GbaLink {
         self.boot = [Boot::Announce, Boot::KeyExchange, Boot::Header, Boot::Program, Boot::PostRecv, Boot::Handshake, Boot::Running][b.min(6) as usize];
         let c = &mut self.client;
         snap::fields!(s, c; data, hs, ds, idx, info, blk, pkt, pkt_len, keys, status, packets, last);
+        snap::fields!(s, self; emu_base, now);
+        let mut has = self.emu.is_some();
+        s.field(&mut has);
+        if s.is_loading() {
+            self.emu = has.then(|| Box::new(gba::Gba::boot(&[])));
+        }
+        if let Some(e) = &mut self.emu {
+            e.snap(s);
+        }
     }
 }
 
