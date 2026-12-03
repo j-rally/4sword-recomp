@@ -615,8 +615,16 @@ fn headless_net(sys: &mut rt::System, renderer: &std::rc::Rc<std::cell::RefCell<
         net::Net::apply(sys, &rec);
         let (xfb, w, h) = sys.run_field();
         let ram = &sys.cpu.ram[..cpu::RAM_SIZE];
-        renderer.borrow_mut().end_field(ram, xfb, w, h);
+        let shown = renderer.borrow_mut().end_field(ram, xfb, w, h);
         sys.hw().io.audio.clear();
+        // FSA_NET_SHOT=N: save the picture every N frames to dumps/net_FFFFF.png (tests).
+        if let (Some(every), Some((id, _, _))) = (std::env::var("FSA_NET_SHOT").ok().and_then(|v| v.parse::<u32>().ok()), shown) {
+            if f % every == 0 {
+                if let Some((tw, th, px)) = renderer.borrow_mut().read_rgba(id) {
+                    write_png(&format!("dumps/net_{f:05}.png"), tw, th, &px);
+                }
+            }
+        }
     }
     let gbas = sys.hw().si.gba_mask;
     eprintln!(
