@@ -177,6 +177,9 @@ pub struct Gfx {
     blit_shader: wgpu::ShaderModule,
     blit_pipes: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     linear: wgpu::Sampler,
+    nearest: wgpu::Sampler,
+    /// Textures for the players' GBA screens (240x160 each).
+    panel_texs: Vec<Option<(wgpu::Texture, wgpu::TextureView)>>,
     dummy: u64,
     pub stats: GfxStats,
 }
@@ -447,6 +450,7 @@ impl Gfx {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let nearest = device.create_sampler(&wgpu::SamplerDescriptor::default());
         let vring = Ring::new(&device, wgpu::BufferUsages::VERTEX, 8 << 20);
         let uring = Ring::new(&device, wgpu::BufferUsages::UNIFORM, 4 << 20);
         let mut g = Gfx {
@@ -479,6 +483,8 @@ impl Gfx {
             blit_shader,
             blit_pipes: HashMap::default(),
             linear,
+            nearest,
+            panel_texs: vec![None, None, None, None],
             dummy,
             stats: GfxStats::default(),
         };
@@ -1088,6 +1094,95 @@ impl Gfx {
         pass.set_bind_group(0, &bg, &[]);
         pass.set_viewport(x0, y0, pic_w, pic_h, 0.0, 1.0);
         pass.draw(0..3, 0..1);
+    }
+
+    /// Draw the players' GBA screens (`(player, 240x160 pixels as 0xAARRGGBB)`) over the
+    /// presented picture: in the side bars beside the 4:3 game picture when they are wide enough
+    /// (P1/P3 left, P2/P4 right), otherwise small in the picture's corners. Call after `blit`.
+    pub fn panels(&mut self, enc: &mut wgpu::CommandEncoder, vis_w: u32, target: &wgpu::TextureView, fmt: wgpu::TextureFormat, tw: u32, th: u32, list: &[(usize, &[u32])]) {
+        let Some(pipe) = self.blit_pipes.get(&fmt).cloned() else { return };
+        if list.is_empty() {
+            return;
+        }
+        let (gw, gh) = (240u32, 160u32);
+        for &(p, px) in list {
+            let slot = &mut self.panel_texs[p & 3];
+            if slot.is_none() {
+                let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("gba panel"),
+                    size: wgpu::Extent3d { width: gw, height: gh, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let view = tex.create_view(&Default::default());
+                *slot = Some((tex, view));
+            }
+            let (tex, _) = slot.as_ref().unwrap();
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                bytemuck::cast_slice(px),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(gw * 4), rows_per_image: Some(gh) },
+                wgpu::Extent3d { width: gw, height: gh, depth_or_array_layers: 1 },
+            );
+        }
+        // Where the game picture is (as in `blit`).
+        let wf = (vis_w as f32 / 640.0).max(1.0);
+        let aspect = 4.0 / 3.0 * wf;
+        let (box_w, box_h) = if tw as f32 > th as f32 * aspect { (th as f32 * aspect, th as f32) } else { (tw as f32, tw as f32 / aspect) };
+        let (bx, by) = ((tw as f32 - box_w) / 2.0, (th as f32 - box_h) / 2.0);
+        let side = bx;
+        let rect = [0.0f32, 0.0, 1.0, 1.0];
+        let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&rect), usage: wgpu::BufferUsages::UNIFORM });
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("gba panels"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipe);
+        for &(p, _) in list {
+            let Some((_, view)) = &self.panel_texs[p & 3] else { continue };
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipe.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.nearest) },
+                ],
+            });
+            let right = p & 1 == 1;
+            let lower = p >= 2;
+            let (x, y, w, h) = if side >= 160.0 {
+                // Side bars: integer-ish scale that fits two panels per bar.
+                let s = (side / gw as f32).min(th as f32 / 2.0 / gh as f32);
+                let (w, h) = (gw as f32 * s, gh as f32 * s);
+                let x = if right { tw as f32 - side + (side - w) / 2.0 } else { (side - w) / 2.0 };
+                let y = if lower { th as f32 / 2.0 + (th as f32 / 2.0 - h) / 2.0 } else { (th as f32 / 2.0 - h) / 2.0 };
+                (x, y, w, h)
+            } else {
+                let w = box_w / 5.0;
+                let h = w * gh as f32 / gw as f32;
+                let m = box_w / 80.0;
+                let x = if right { bx + box_w - w - m } else { bx + m };
+                let y = if lower { by + box_h - h - m } else { by + m };
+                (x, y, w, h)
+            };
+            pass.set_bind_group(0, &bg, &[]);
+            pass.set_viewport(x.max(0.0), y.max(0.0), w, h, 0.0, 1.0);
+            pass.draw(0..3, 0..1);
+        }
     }
 
 }

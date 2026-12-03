@@ -233,6 +233,9 @@ impl App {
         let mut enc = device.create_command_encoder(&Default::default());
         if let Some((id, vw, vh)) = self.shown {
             gx.blit(&mut enc, id, vw, vh, &view, g.config.format, g.config.width, g.config.height);
+            let hw = self.sys.hw();
+            let list: Vec<(usize, &[u32])> = hw.si.gba.iter().enumerate().filter_map(|(p, l)| l.as_ref()?.emu.as_ref().map(|e| (p, &e.frame[..]))).collect();
+            gx.panels(&mut enc, vw, &view, g.config.format, g.config.width, g.config.height, &list);
         } else {
             drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,

@@ -22,7 +22,7 @@ pub struct System {
 }
 
 /// Save-state format version: bump when any snapped struct changes.
-pub const STATE_VERSION: u32 = 2;
+pub const STATE_VERSION: u32 = 3;
 const STATE_MAGIC: &[u8; 8] = b"FSASTATE";
 
 /// FNV-1a, for fingerprints.
