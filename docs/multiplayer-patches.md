@@ -1,6 +1,7 @@
 # Multiplayer research spike: how the game talks to Game Boy Advances
 
-Status: research. Decision needed (see the end).
+Status: route 1 (native fake GBA) chosen and in progress. The game boots, links and starts a
+four-player Hyrulean Adventure with four fake GBAs; sub-screens are not drawn yet.
 
 ## What the game does
 
@@ -66,3 +67,27 @@ Netplay (lockstep, invites, lobby, overlay UI) is independent of which route is 
 - Serve-mode commands `save FILE` and `load FILE`. `tools/serve_cmd.py` sends one command.
 - `--extract DISC_PATH OUT` copies a file from the disc image. `--state-raw` decompresses a save
   state.
+
+## Native fake GBA: progress
+
+Run with `FSA_FAKE_GBA=0,1,2,3` (ports that act as GBAs); `FSA_LOG_GBA=1` logs the link traffic
+and every packet. Each fake GBA takes its buttons from the controller on the same port.
+
+1. **JoyBoot (done).** `crates/hw/src/gba.rs` answers like the GBA BIOS: key exchange, encrypted
+   upload with CRC check, check value, game-code echo. The DSP half of the key exchange is emulated
+   in `crates/dsp` (the SDK's key task, detected by hash, also when the task manager switches to it
+   again for the next port).
+2. **Client link layer (done).** The uploaded program is a stub that unpacks the real client (LZ77)
+   to `0x02025800` (`tools/gbadis.py unpack`). Its link protocol, reimplemented in `gba.rs`:
+   - JOY reset: the client offers its game code (status `0x28`); the game echoes it (`0x30`),
+     writes 4 and reads an 8-word info block. A fresh client reports zeros; the game then assigns
+     one with a block exchange (word `2` + 8 words, read back) and re-handshakes, after which the
+     game writes a word that the client echoes.
+   - Data phase: packets of 26/24/16/12 words (header bits 25..24); type in bits 31..28, sequence
+     in 23..22, checksum (byte sum of words 2..) in the low byte. After each packet the game reads
+     one reply word: `crc8(keys) << 24 | keys << 8 | status` (keys: A B Select Start Right Left Up
+     Down R L; status 1, or 2/3 to acknowledge bulk/stream ends; CRC-8 polynomial 0xCD).
+   - Types: 5 per-frame sprites/state, 6/7/8 bulk transfer to a target (palette, BG maps, VRAM,
+     optionally LZ-compressed), 9 flags, 10/11/12 a 256-byte stream, 13 scene switch.
+3. **Next: the sub-screen renderer.** Decode the bulk transfers and per-frame packets into a GBA
+   picture (tiles, maps, palettes, sprites) per player, shown as a panel.

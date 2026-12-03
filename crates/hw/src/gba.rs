@@ -4,6 +4,10 @@
 //! encrypted program and its CRC. The protocol is as documented by the community (Icedude907's
 //! gba-joyboot-client and Seth Larson's port, MIT). Afterwards the uploaded client program would
 //! run on the GBA; `client` takes its place.
+//!
+//! Phase 2 is the uploaded client's own link layer: after a reset it offers its game code, takes
+//! the game's key, reports an info block, then receives fixed-length packets (12/16/24/26 words)
+//! and answers each with one reply word carrying the player's GBA buttons.
 
 use std::fmt::Write as _;
 
@@ -59,6 +63,71 @@ pub struct GbaLink {
     pub log: bool,
     /// Words sent by the game after boot (for protocol research).
     pub trace: Vec<String>,
+    /// The running client program's link state.
+    pub client: Client,
+}
+
+/// Packet lengths in words (header included), by header bits 25..24.
+const PKT_LEN: [usize; 4] = [26, 24, 16, 12];
+
+/// The client's link layer state after boot (see `docs/multiplayer-patches.md`).
+#[derive(Default, Clone)]
+pub struct Client {
+    /// Handshake done: packets flow.
+    pub data: bool,
+    /// Handshake step: 0 idle (needs reset), 1 code offered, 2 await key, 3 await 4, 4 sending
+    /// info, 5 await X, 6 echo X.
+    hs: u8,
+    /// Data phase: 0 idle, 1 reply pending, 2 block exchange, 3 receiving a packet.
+    ds: u8,
+    idx: usize,
+    info: [u32; 8],
+    blk: [u32; 8],
+    pkt: Vec<u32>,
+    pkt_len: usize,
+    /// GBA buttons, 1 = pressed: A B Select Start Right Left Up Down R L.
+    pub keys: u16,
+    /// Reply status: 1 normal, 2 bulk transfer done, 3 stream end acknowledged.
+    status: u8,
+    /// Complete packets received since boot.
+    pub packets: u64,
+    /// Last complete packet.
+    pub last: Vec<u32>,
+}
+
+/// GBA buttons (1 = pressed: A B Select Start Right Left Up Down R L) from a GameCube pad:
+/// A, B, Z/X/Y = Select, Start, D-pad or stick, L, R.
+pub fn keys_from_pad(p: &crate::PadState) -> u16 {
+    let b = p.buttons;
+    let mut k = 0u16;
+    let mut set = |on: bool, bit: u16| {
+        if on {
+            k |= 1 << bit;
+        }
+    };
+    set(b & 0x0100 != 0, 0);
+    set(b & 0x0200 != 0, 1);
+    set(b & 0x0C10 != 0, 2);
+    set(b & 0x1000 != 0, 3);
+    set(b & 0x0002 != 0 || p.stick_x > 178, 4);
+    set(b & 0x0001 != 0 || p.stick_x < 78, 5);
+    set(b & 0x0008 != 0 || p.stick_y > 178, 6);
+    set(b & 0x0004 != 0 || p.stick_y < 78, 7);
+    set(b & 0x0020 != 0, 8);
+    set(b & 0x0040 != 0, 9);
+    k
+}
+
+/// The reply word's CRC: CRC-8, polynomial 0xCD, MSB first, init 0.
+pub fn crc8(data: &[u8]) -> u8 {
+    let mut c = 0u8;
+    for &b in data {
+        c ^= b;
+        for _ in 0..8 {
+            c = if c & 0x80 != 0 { (c << 1) ^ 0xCD } else { c << 1 };
+        }
+    }
+    c
 }
 
 impl GbaLink {
@@ -75,6 +144,7 @@ impl GbaLink {
             image: Vec::new(),
             log: std::env::var_os("FSA_LOG_GBA").is_some(),
             trace: Vec::new(),
+            client: Client::default(),
         };
         g.restart();
         g
@@ -219,7 +289,10 @@ impl GbaLink {
                 // The host echoes the game code: boot complete.
                 self.take_recv();
                 self.boot = Boot::Running;
+                // The client's link init clears JOYSTAT and writes JOY_TRANS = 0, which raises the
+                // send flag: the game sees status 0x08 until it resets the link.
                 self.joystat = 0;
+                self.write_send(0);
                 if self.log {
                     eprintln!("[gba{}] client program started", self.port);
                 }
@@ -255,25 +328,207 @@ impl GbaLink {
 
     // ---- after boot: the client program's side of the link (being reverse engineered) ----
 
-    fn client_recv(&mut self) {
-        let w = self.take_recv();
+    /// The game code the client offers after a reset (multiboot header word at 0xAC).
+    fn game_code(&self) -> u32 {
+        self.image.get(0xAC / 4).copied().unwrap_or(0)
+    }
+
+    fn client_fail(&mut self, why: &str) {
         if self.log {
-            let mut s = String::new();
-            let _ = write!(s, "{w:08X}");
-            self.trace.push(s);
-            eprintln!("[gba{}] game -> gba {w:08X}", self.port);
+            eprintln!("[gba{}] link dropped: {why}", self.port);
         }
+        self.joystat &= JOYSTAT_AUTO;
+        self.client.data = false;
+        self.client.hs = 0;
     }
 
     fn client_reset(&mut self) {
-        if self.log {
-            eprintln!("[gba{}] JOY reset while running", self.port);
+        let code = self.game_code();
+        self.write_send(code);
+        self.write_joy_safe(0x20);
+        let c = &mut self.client;
+        c.data = false;
+        c.hs = 1;
+        c.ds = 0;
+        // A fresh client reports an all-zero info block (no cartridge). The game answers by
+        // assigning one with a block exchange (word 2), which later handshakes must report back.
+        if c.status == 0 {
+            c.status = 1;
         }
     }
 
+    /// The game read JOY_TRANS (the send-complete interrupt on the GBA).
+    fn client_read(&mut self) {
+        let c = &mut self.client;
+        let ok = if !c.data {
+            match c.hs {
+                1 => {
+                    c.hs = 2;
+                    true
+                }
+                4 if c.idx == 8 => {
+                    if c.info[0] >> 24 != 0 {
+                        c.hs = 5;
+                    } else {
+                        c.data = true;
+                        c.hs = 0;
+                        c.ds = 0;
+                    }
+                    true
+                }
+                4 => {
+                    let v = c.info[c.idx];
+                    c.idx += 1;
+                    self.write_send(v);
+                    true
+                }
+                6 => {
+                    c.data = true;
+                    c.hs = 0;
+                    c.ds = 0;
+                    if self.log {
+                        eprintln!("[gba{}] link up", self.port);
+                    }
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            match c.ds {
+                1 => {
+                    c.ds = 0;
+                    true
+                }
+                2 if c.idx >= 8 => {
+                    if c.idx == 16 {
+                        c.info = c.blk;
+                        c.ds = 0;
+                    } else {
+                        let v = c.blk[c.idx - 8];
+                        c.idx += 1;
+                        self.write_send(v);
+                    }
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !ok {
+            self.client_fail("unexpected read");
+        }
+    }
+
+    /// The game wrote a word (the receive-complete interrupt on the GBA).
+    fn client_recv(&mut self) {
+        let w = self.take_recv();
+        let code = self.game_code();
+        let c = &mut self.client;
+        let ok = if !c.data {
+            match c.hs {
+                2 if w == code => {
+                    self.write_joy_safe(0x30);
+                    self.client.hs = 3;
+                    true
+                }
+                3 if w == 4 => {
+                    let v = c.info[0];
+                    c.idx = 1;
+                    c.hs = 4;
+                    self.write_send(v);
+                    true
+                }
+                5 => {
+                    c.info[2] = w;
+                    c.hs = 6;
+                    self.write_send(w);
+                    true
+                }
+                _ => false,
+            }
+        } else {
+            match c.ds {
+                0 => {
+                    c.idx = 0;
+                    let t = w >> 28;
+                    if w == 2 {
+                        c.ds = 2;
+                        true
+                    } else if w == 3 {
+                        // The game asks for a fresh handshake (after assigning an info block).
+                        self.client_fail("re-handshake");
+                        return;
+                    } else if t == 0 || t == 15 {
+                        false
+                    } else if t <= 4 {
+                        true
+                    } else {
+                        c.pkt_len = PKT_LEN[((w >> 24) & 3) as usize];
+                        c.pkt.clear();
+                        c.ds = 3;
+                        self.packet_word(w);
+                        true
+                    }
+                }
+                3 => {
+                    self.packet_word(w);
+                    true
+                }
+                2 if c.idx < 8 => {
+                    c.blk[c.idx] = w;
+                    c.idx += 1;
+                    if c.idx == 8 {
+                        c.blk[0] = (c.blk[0] & !0x00FF_0000) | (c.info[0] & 0x00FF_0000);
+                        c.blk[3] = c.info[3];
+                        c.idx = 9;
+                        let v = c.blk[0];
+                        self.write_send(v);
+                    }
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !ok {
+            self.client_fail(&format!("unexpected write {w:08X}"));
+        }
+    }
+
+    fn packet_word(&mut self, w: u32) {
+        let c = &mut self.client;
+        c.pkt.push(w);
+        if c.pkt.len() < c.pkt_len {
+            return;
+        }
+        let kind = c.pkt[0] >> 28;
+        // Bulk end (8) and stream end (12) are acknowledged in the reply status.
+        match kind {
+            8 => c.status = 2,
+            12 => c.status = 3,
+            _ => {}
+        }
+        let keys = c.keys & 0x3FF;
+        let crc = crc8(&[keys as u8, (keys >> 8) as u8]) as u32;
+        let reply = crc << 24 | (keys as u32) << 8 | c.status as u32;
+        c.status = 1;
+        c.ds = 1;
+        c.packets += 1;
+        c.last = std::mem::take(&mut c.pkt);
+        if self.log {
+            let sum: u32 = self.client.last[2..].iter().flat_map(|w| w.to_le_bytes()).map(|b| b as u32).sum::<u32>() & 0xFF;
+            let p = &self.client.last;
+            let mut s = format!("type {kind:2} len {:2} seq {} sum {}", p.len(), (p[0] >> 22) & 3, if sum == p[0] & 0xFF { "ok" } else { "BAD" });
+            for w in p.iter() {
+                let _ = write!(s, " {w:08X}");
+            }
+            eprintln!("[gba{}] packet {}", self.port, s);
+            self.trace.push(s);
+        }
+        self.write_send(reply);
+    }
+
     fn on_host_read(&mut self) {
-        if self.boot == Boot::Running && self.log {
-            eprintln!("[gba{}] game <- gba {:08X} stat {:02X}", self.port, self.send_buf, self.joystat);
+        if self.boot == Boot::Running {
+            self.client_read();
         }
     }
 
@@ -283,6 +538,8 @@ impl GbaLink {
         snap::fields!(s, self; joystat, send_buf, recv_buf, client_key, datalen, readpos, image);
         s.field(&mut b);
         self.boot = [Boot::Announce, Boot::KeyExchange, Boot::Header, Boot::Program, Boot::PostRecv, Boot::Handshake, Boot::Running][b.min(6) as usize];
+        let c = &mut self.client;
+        snap::fields!(s, c; data, hs, ds, idx, info, blk, pkt, pkt_len, keys, status, packets, last);
     }
 }
 
@@ -333,5 +590,53 @@ mod tests {
         let p = g.program();
         assert_eq!(p.len(), romlen);
         assert_eq!(&p[0xC0..0xC4], &prog[0x30].to_le_bytes());
+    }
+
+    #[test]
+    fn crc8_reference_values() {
+        assert_eq!(crc8(&[0, 0]), 0x00);
+        assert_eq!(crc8(&[1, 0]), 0x98);
+        assert_eq!(crc8(&[0, 0x80]), 0x4C);
+        assert_eq!(crc8(&[0xFF, 0x03]), 0xFC);
+    }
+
+    /// Plays the game's side of the client link: handshake, info block, one packet.
+    #[test]
+    fn client_link_handshake_and_packet() {
+        let w = |g: &mut GbaLink, v: u32| g.command(&[0x15, v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8]);
+        let r = |g: &mut GbaLink| {
+            let o = g.command(&[0x14]);
+            u32::from_le_bytes(o[..4].try_into().unwrap())
+        };
+        let stat = |g: &mut GbaLink| g.command(&[0x00])[2];
+        let mut g = GbaLink::new(0);
+        g.image = vec![0; 0x100];
+        g.image[0xAC / 4] = 0x4553_3447; // "G4SE"
+        g.boot = Boot::Running;
+        g.command(&[0xFF]);
+        assert_eq!(stat(&mut g), 0x28);
+        assert_eq!(r(&mut g), 0x4553_3447);
+        assert_eq!(stat(&mut g), 0x20);
+        w(&mut g, 0x4553_3447);
+        assert_eq!(stat(&mut g), 0x30);
+        w(&mut g, 4);
+        for _ in 0..8 {
+            assert_eq!(stat(&mut g), 0x38);
+            assert_eq!(r(&mut g), 0);
+        }
+        // A fresh client (info byte 3 = 0) goes straight to the data phase.
+        assert!(g.client.data);
+        g.client.keys = 1; // A
+        let mut pkt = vec![0u32; 12];
+        pkt[0] = 0x5300_0000; // type 5, length code 3 (12 words)
+        pkt[2] = 0x0102_0304;
+        pkt[0] |= 10;
+        for &v in &pkt {
+            w(&mut g, v);
+        }
+        assert_eq!(stat(&mut g), 0x38);
+        assert_eq!(r(&mut g), 0x98 << 24 | 1 << 8 | 1);
+        assert_eq!(g.client.packets, 1);
+        assert_eq!(stat(&mut g), 0x30);
     }
 }

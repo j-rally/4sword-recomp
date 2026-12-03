@@ -1000,6 +1000,20 @@ impl Dsp {
                 ctx.ram[(a + 1) % n] = v[1];
             }
         }
+        // Switching (again) to the GBA key task: emulate it, as when the ROM boots it.
+        if m[4] == 0x380 {
+            let a = ra(m[3]);
+            let h = ctx.ram.get(a..a + 0x380).map(|b| b.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01B3)));
+            if h == Some(GBA_TASK_HASH) {
+                if self.log_mail {
+                    eprintln!("[dsp] task switch to the GBA key task (emulated)");
+                }
+                self.gba_task = 1;
+                self.gba_mails.clear();
+                self.send_mail(0xDCD1_0000);
+                return;
+            }
+        }
         for k in 0..m[4] as usize / 2 {
             let a = (ra(m[3]) + 2 * k) % n;
             self.iram[(m[5] as usize + k) & 0xFFF] = u16::from_be_bytes([ctx.ram[a], ctx.ram[(a + 1) % n]]);

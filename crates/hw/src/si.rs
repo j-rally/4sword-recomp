@@ -178,6 +178,7 @@ impl Si {
                 eprintln!("[gba{ch}] cmd {cmd:02X} from {}", guest_stack(c));
             }
             let link = self.gba[ch].get_or_insert_with(|| crate::gba::GbaLink::new(ch));
+            link.client.keys = crate::gba::keys_from_pad(p);
             Some(link.command(&self.buf[..out_len.min(128)]))
         } else if !p.connected {
             None
