@@ -39,6 +39,12 @@ pub fn machine_hash(sys: &mut rt::System) -> u64 {
 pub fn fingerprint(sys: &rt::System) -> u64 {
     let mut h = sys.fingerprint ^ (rt::STATE_VERSION as u64) << 56;
     // The program itself: its size and samples of its bytes (cheap, and catches different builds).
+    // FSA_NET_ANY_BUILD=1 (tests, set on every PC) leaves it out, so builds for different systems
+    // can play together to show they run the game identically.
+    let any = std::env::var("FSA_NET_ANY_BUILD").map(|v| v == "1").unwrap_or(false);
+    if any {
+        return h ^ 0xA11B;
+    }
     if let Ok(exe) = std::env::current_exe().and_then(std::fs::read) {
         h = (h ^ exe.len() as u64).wrapping_mul(0x100_0000_01B3);
         for chunk in exe.chunks(1 << 16) {
