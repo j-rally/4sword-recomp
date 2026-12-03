@@ -300,3 +300,17 @@ fn new_players_wait_until_the_game_can_take_them() {
     assert!(!sim.peers[0].s.players_waiting());
     assert!(sim.agree(0, 1, 0) > 100);
 }
+
+#[test]
+fn a_slow_download_of_the_game_is_waited_for() {
+    let mut sim = Sim::new(13, 40, 10, 0.02);
+    // The game takes 30 s to arrive (a relay), far past the 8 s for a stuck player.
+    sim.net.borrow_mut().state_delay = 30_000;
+    let red = sim.join("Red", 1, 7);
+    sim.run(10_000);
+    assert_eq!(sim.peers[0].s.sending_to(), ["Red"]);
+    sim.run(30_000);
+    assert!(sim.peers[0].s.sending_to().is_empty());
+    assert!(!sim.peers[0].events.iter().any(|e| matches!(e, SessionEvent::Left { .. })), "Red was dropped while downloading");
+    assert!(sim.agree(0, red, 0) > 100);
+}

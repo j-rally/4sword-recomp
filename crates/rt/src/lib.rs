@@ -356,7 +356,7 @@ impl System {
 
     /// `save_state`, compressed (for files and the network).
     pub fn save_state_compressed(&mut self) -> Vec<u8> {
-        zstd::bulk::compress(&self.save_state(), 1).expect("zstd")
+        zstd::bulk::compress(&self.save_state(), 3).expect("zstd")
     }
 
     pub fn load_state_compressed(&mut self, data: &[u8]) -> Result<(), String> {

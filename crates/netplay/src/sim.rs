@@ -16,12 +16,14 @@ pub struct World {
     order: Vec<((PeerId, PeerId), u64)>,
     links: Vec<(PeerId, PeerId)>,
     pub sent_bytes: u64,
+    /// Extra delivery time of a save state (a big transfer through a slow relay).
+    pub state_delay: u64,
 }
 
 pub type Net = Rc<RefCell<World>>;
 
 pub fn world(seed: u64, latency: u64, jitter: u64, loss: f64) -> Net {
-    Rc::new(RefCell::new(World { now: 0, rng: seed | 1, latency, jitter, loss, queue: Vec::new(), order: Vec::new(), links: Vec::new(), sent_bytes: 0 }))
+    Rc::new(RefCell::new(World { now: 0, rng: seed | 1, latency, jitter, loss, queue: Vec::new(), order: Vec::new(), links: Vec::new(), sent_bytes: 0, state_delay: 0 }))
 }
 
 impl World {
@@ -68,6 +70,9 @@ impl Transport for Endpoint {
         w.sent_bytes += data.len() as u64;
         let mut t = w.now + w.delay();
         if reliable {
+            if data.first() == Some(&4) {
+                t += w.state_delay;
+            }
             let key = (self.id, to);
             let i = match w.order.iter().position(|(k, _)| *k == key) {
                 Some(i) => i,

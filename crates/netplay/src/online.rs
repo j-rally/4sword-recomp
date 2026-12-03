@@ -146,6 +146,10 @@ async fn run(key: Option<[u8; 32]>, dial: Option<EndpointId>, mut cmds: tmpsc::U
     if dial.is_none() {
         b = b.alpns(vec![ALPN.to_vec()]);
     }
+    // FSA_NET_RELAY_ONLY=1 (tests): no direct UDP at all, as between two strict home routers.
+    if std::env::var_os("FSA_NET_RELAY_ONLY").is_some() {
+        b = b.clear_ip_transports();
+    }
     let ep = match b.bind().await {
         Ok(e) => e,
         Err(e) => {
@@ -198,7 +202,7 @@ async fn run(key: Option<[u8; 32]>, dial: Option<EndpointId>, mut cmds: tmpsc::U
         tokio::select! {
             Some((id, conn)) = new_rx.recv() => {
                 let (rtx, rrx) = tmpsc::unbounded_channel::<Vec<u8>>();
-                spawn_peer(id, conn.clone(), dial.is_some(), rrx, ev.clone(), gone_tx.clone());
+                spawn_peer(id, conn.clone(), dial.is_some(), rrx, ev.clone(), gone_tx.clone(), status.clone());
                 peers.insert(id, PeerConn { conn, reliable: rtx });
                 let _ = ev.send(NetEvent::Connected(id));
             }
@@ -237,7 +241,7 @@ async fn run(key: Option<[u8; 32]>, dial: Option<EndpointId>, mut cmds: tmpsc::U
 }
 
 /// Per connection: one stream each way for reliable messages (length-prefixed) plus datagrams.
-fn spawn_peer(id: PeerId, conn: Connection, dialer: bool, mut out: tmpsc::UnboundedReceiver<Vec<u8>>, ev: mpsc::Sender<NetEvent>, gone: tmpsc::UnboundedSender<PeerId>) {
+fn spawn_peer(id: PeerId, conn: Connection, dialer: bool, mut out: tmpsc::UnboundedReceiver<Vec<u8>>, ev: mpsc::Sender<NetEvent>, gone: tmpsc::UnboundedSender<PeerId>, status: Status) {
     let c = conn.clone();
     let g = gone.clone();
     tokio::spawn(async move {
@@ -279,7 +283,22 @@ fn spawn_peer(id: PeerId, conn: Connection, dialer: bool, mut out: tmpsc::Unboun
                 break;
             }
             let mut buf = vec![0u8; n];
-            if r.read_exact(&mut buf).await.is_err() {
+            // A big message (the game) shows its progress, as it can take a while through a relay.
+            let step = if dialer && n > 1 << 20 { 256 << 10 } else { n.max(1) };
+            let mut got = 0;
+            let mut ok = true;
+            while got < n {
+                let k = step.min(n - got);
+                if r.read_exact(&mut buf[got..got + k]).await.is_err() {
+                    ok = false;
+                    break;
+                }
+                got += k;
+                if step < n {
+                    set(&status, &format!("Getting the host's game: {:.1} of {:.1} MB", got as f64 / 1048576.0, n as f64 / 1048576.0));
+                }
+            }
+            if !ok {
                 break;
             }
             if e.send(NetEvent::Message(id, buf)).is_err() {

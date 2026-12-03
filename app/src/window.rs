@@ -704,7 +704,10 @@ fn draw_hud(c: &mut Canvas, net: Option<&mut Net>, stalled: Option<Instant>, sta
     if let Some(t) = stalled {
         if t.elapsed() > Duration::from_millis(600) {
             let who = n.session.waiting_for();
-            let msg = if !n.session.is_host() {
+            let sending = n.session.sending_to();
+            let msg = if !sending.is_empty() {
+                format!("Sending the game to {}...", sending.join(", "))
+            } else if !n.session.is_host() {
                 "Waiting for the host...".to_string()
             } else if who.is_empty() {
                 "Waiting...".to_string()

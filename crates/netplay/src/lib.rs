@@ -91,6 +91,8 @@ const RESEND_MS: u64 = 25;
 const PING_MS: u64 = 500;
 /// Give up on a client whose input has been missing this long (ms).
 const STALL_KICK_MS: u64 = 8000;
+/// A joiner still receiving the game (slow through a relay) is given this long.
+const LOAD_KICK_MS: u64 = 300_000;
 
 #[derive(Clone, Debug, PartialEq)]
 enum Owner {
@@ -113,6 +115,8 @@ struct Peer {
     last_send: u64,
     rtt: u64,
     hashes: BTreeMap<Frame, u64>,
+    /// When the game was sent to it, until it says it arrived.
+    loading_since: Option<u64>,
 }
 
 enum Role {
@@ -307,6 +311,14 @@ impl Session {
             .collect()
     }
 
+    /// Host: players still receiving the game.
+    pub fn sending_to(&self) -> Vec<String> {
+        match &self.role {
+            Role::Host { peers, .. } => peers.values().filter(|p| p.loading_since.is_some()).map(|p| p.name.clone()).collect(),
+            Role::Client { .. } => Vec::new(),
+        }
+    }
+
     pub fn take_events(&mut self) -> Vec<SessionEvent> {
         std::mem::take(&mut self.events)
     }
@@ -347,7 +359,7 @@ impl Session {
     fn on_connect(&mut self, p: PeerId) {
         match &mut self.role {
             Role::Host { peers, .. } => {
-                peers.insert(p, Peer { name: String::new(), slots: Vec::new(), welcomed: false, needs_state: false, need: 0, sent_to: 0, last_send: 0, rtt: 100, hashes: BTreeMap::new() });
+                peers.insert(p, Peer { name: String::new(), slots: Vec::new(), welcomed: false, needs_state: false, need: 0, sent_to: 0, last_send: 0, rtt: 100, hashes: BTreeMap::new(), loading_since: None });
             }
             Role::Client { host, .. } => {
                 *host = Some(p);
@@ -504,6 +516,15 @@ impl Session {
             Msg::Bye => {
                 self.on_disconnect(p);
             }
+            Msg::Loaded { .. } => {
+                if let Some(peer) = peers.get_mut(&p) {
+                    peer.loading_since = None;
+                }
+                // Their input starts now: the stall clock starts again.
+                if let Role::Host { stall_since: Some(t), .. } = &mut self.role {
+                    *t = self.now;
+                }
+            }
             _ => {}
         }
     }
@@ -521,6 +542,9 @@ impl Session {
                 records.retain(|&f, _| f >= frame);
                 *running = true;
                 self.events.push(SessionEvent::LoadState { frame, data });
+                if let Role::Client { host: Some(h), .. } = self.role {
+                    self.send(h, true, &Msg::Loaded { frame });
+                }
             }
             Msg::Reject { reason } => {
                 *ended = true;
@@ -549,6 +573,7 @@ impl Session {
     /// Host: the state asked for by `SaveState` (the machine at the start of the current frame).
     pub fn provide_state(&mut self, data: Vec<u8>) {
         let frame = self.frame;
+        let now = self.now;
         let Role::Host { peers, slot_start, .. } = &mut self.role else { return };
         let mut to = Vec::new();
         for (&p, peer) in peers.iter_mut() {
@@ -557,6 +582,7 @@ impl Session {
                 peer.need = frame;
                 peer.sent_to = frame;
                 peer.hashes.clear();
+                peer.loading_since = Some(now);
                 let start = peer.slots.first().map(|&s| slot_start[s as usize]).unwrap_or(frame);
                 to.push((p, !peer.welcomed, peer.slots.clone(), start));
                 peer.welcomed = true;
@@ -761,16 +787,22 @@ impl Session {
     /// Host: drop a client whose input has been missing for a long time (their players go idle
     /// and can rejoin).
     fn kick_stalled(&mut self) {
-        let Role::Host { stall_since: Some(t), owner, slot_start, inputs, .. } = &self.role else { return };
+        let Role::Host { stall_since: Some(t), owner, slot_start, inputs, peers, .. } = &self.role else { return };
         if self.now < t + STALL_KICK_MS {
             return;
         }
+        let now = self.now;
+        // Someone still receiving the game isn't stuck (unless it takes very long).
+        let loading = |p: &PeerId| peers.get(p).and_then(|x| x.loading_since).map(|l| now < l + LOAD_KICK_MS).unwrap_or(false);
         let late: Vec<PeerId> = (0..4)
             .filter_map(|s| match owner[s] {
-                Owner::Peer(p) if self.frame >= slot_start[s] && !inputs[s].contains_key(&self.frame) => Some(p),
+                Owner::Peer(p) if self.frame >= slot_start[s] && !inputs[s].contains_key(&self.frame) && !loading(&p) => Some(p),
                 _ => None,
             })
             .collect();
+        if late.is_empty() {
+            return;
+        }
         for p in late {
             eprintln!("[net] no input from peer {p} for {} s: dropping them", STALL_KICK_MS / 1000);
             self.send(p, true, &Msg::Bye);

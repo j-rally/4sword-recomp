@@ -2,7 +2,7 @@
 
 use crate::{Event, Frame, Pad, Record};
 
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayerInfo {
@@ -32,6 +32,8 @@ pub enum Msg {
     /// Host -> everyone: who plays which slot.
     Roster { players: Vec<PlayerInfo> },
     Bye,
+    /// Client -> host: the state for `frame` arrived (it can be slow through a relay).
+    Loaded { frame: Frame },
 }
 
 struct W(Vec<u8>);
@@ -181,6 +183,10 @@ impl Msg {
                 }
             }
             Msg::Bye => w.u8(11),
+            Msg::Loaded { frame } => {
+                w.u8(12);
+                w.u32(*frame);
+            }
         }
         w.0
     }
@@ -218,6 +224,7 @@ impl Msg {
                 Msg::Roster { players }
             }
             11 => Msg::Bye,
+            12 => Msg::Loaded { frame: r.u32()? },
             _ => return None,
         };
         (r.1 == b.len()).then_some(m)
@@ -243,6 +250,7 @@ mod tests {
             Msg::Pong { t: 43 },
             Msg::Roster { players: vec![PlayerInfo { slot: 0, name: "a".into(), online: true }, PlayerInfo { slot: 3, name: "b".into(), online: false }] },
             Msg::Bye,
+            Msg::Loaded { frame: 31054 },
         ];
         for m in msgs {
             let b = m.encode();

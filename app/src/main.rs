@@ -84,6 +84,19 @@ fn main() {
                 std::fs::write(o, raw).expect("write");
                 return;
             }
+            // --zstd-bench RAW: size and time of each compression level for a raw state (research).
+            "--zstd-bench" => {
+                let d = std::fs::read(args.next().expect("RAW")).expect("read");
+                for lv in [1, 3, 6, 9, 12, 15, 19] {
+                    let t = std::time::Instant::now();
+                    let c = zstd::bulk::compress(&d, lv).unwrap();
+                    let tc = t.elapsed().as_secs_f64();
+                    let t = std::time::Instant::now();
+                    let _ = zstd::stream::decode_all(&c[..]).unwrap();
+                    println!("level {lv}: {} KB, {tc:.2} s, unpack {:.2} s", c.len() / 1024, t.elapsed().as_secs_f64());
+                }
+                return;
+            }
             "--host" => net_host = true,
             "--join" => net_join = args.next(),
             "--disc" => disc_path = args.next().map(PathBuf::from),
