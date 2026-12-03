@@ -16,6 +16,8 @@
 //!
 //! The session knows nothing of the game: the app runs frames, makes and loads states and hashes.
 
+#[cfg(feature = "online")]
+pub mod online;
 pub mod sim;
 pub mod wire;
 

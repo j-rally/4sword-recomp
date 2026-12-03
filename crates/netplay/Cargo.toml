@@ -4,3 +4,9 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+iroh = { version = "1.6", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"], optional = true }
+
+[features]
+# The real network (iroh: peer-to-peer QUIC with hole punching and relays).
+online = ["dep:iroh", "dep:tokio"]
