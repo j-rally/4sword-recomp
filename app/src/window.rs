@@ -39,7 +39,7 @@ pub struct App {
     stat_fields: u64,
     last_flush: Instant,
     /// FSA_INPUT test script (field, pad) - overrides the controller while set.
-    script: Vec<(u64, hw::PadState)>,
+    script: crate::InputScript,
     /// FSA_EXIT_AT: quit after this many fields (automated test runs).
     exit_at: Option<u64>,
     /// FSA_SHOT_EVERY: save the shown frame to dumps/win_NNNNN.png every N fields (tests).
@@ -172,14 +172,11 @@ impl App {
         self.last_field = if now - self.last_field > period * 10 { now } else { (self.last_field + min).max(now - period * 4) };
 
         // Input -> pad 1
-        let mut pad = self.input.poll();
-        // A test script drives the pad until its last entry; the real controller takes over after.
-        if self.script.last().map(|(f, _)| self.fields <= *f).unwrap_or(false) {
-            if let Some((_, p)) = self.script.iter().rev().find(|(f, _)| *f <= self.fields) {
-                pad = *p;
-            }
+        self.sys.hw().pads[0] = self.input.poll();
+        // A test script drives the pads until its last entry; the real controller takes over after.
+        if self.script.last().map(|f| self.fields <= f).unwrap_or(false) {
+            self.script.apply(self.fields, &mut self.sys.hw().pads);
         }
-        self.sys.hw().pads[0] = pad;
 
         // Run one field of the game.
         let t_run = Instant::now();

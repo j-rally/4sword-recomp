@@ -101,9 +101,7 @@ fn main() {
             let script = std::env::var("FSA_INPUT").map(|s| parse_input_script(&s)).unwrap_or_default();
             sys.hw().pads[0] = hw::PadState { connected: true, ..hw::PadState::default() };
             for n in 0..skip {
-                if let Some((_, p)) = script.iter().rev().find(|(f, _)| *f <= n) {
-                    sys.hw().pads[0] = *p;
-                }
+                script.apply(n, &mut sys.hw().pads);
                 sys.run_field();
                 sys.hw().io.audio.clear();
             }
@@ -158,6 +156,7 @@ fn main() {
     // FSA_INPUT="300:start,310:,600:a,620:,700:up+b" - from that field on, hold those
     // GameCube inputs (a b x y z l r start, up/down/left/right on the stick, cu/cd/cl/cr
     // on the C-stick, du/dd/dl/dr on the d-pad); an empty list releases everything.
+    // "700:2/a" drives pad 2 instead of pad 1.
     let script = std::env::var("FSA_INPUT").map(|s| parse_input_script(&s)).unwrap_or_default();
     // Like the window (which always reports pad 1), a controller is plugged in from boot.
     sys.hw().pads[0] = hw::PadState { connected: true, ..hw::PadState::default() };
@@ -181,9 +180,7 @@ fn main() {
         if hprof_from == Some(n) {
             hprof = Some(hprof::Profiler::start());
         }
-        if let Some((_, p)) = script.iter().rev().find(|(f, _)| *f <= n as u64) {
-            sys.hw().pads[0] = *p;
-        }
+        script.apply(n as u64, &mut sys.hw().pads);
         let tf = std::time::Instant::now();
         // FSA_DRAW_LOG: log every draw of the last field.
         gfx::DRAW_LOG.store(n + 1 == fields && std::env::var_os("FSA_DRAW_LOG").is_some(), std::sync::atomic::Ordering::Relaxed);
@@ -299,9 +296,7 @@ fn main() {
             let every: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(10).max(1);
             let scr = parse_input_script(lines.next().unwrap_or(""));
             for k in 0..count {
-                if let Some((_, p)) = scr.iter().rev().find(|(f, _)| *f <= k) {
-                    sys.hw().pads[0] = *p;
-                }
+                scr.apply(k, &mut sys.hw().pads);
                 let (xfb, w, h) = sys.run_field();
                 let shown = {
                     let ram = &sys.cpu.ram[..cpu::RAM_SIZE];
@@ -407,11 +402,43 @@ fn write_wav(path: &str, rate: u32, s: &[i16]) {
     std::fs::write(path, b).expect("write wav");
 }
 
-pub fn parse_input_script(s: &str) -> Vec<(u64, hw::PadState)> {
-    let mut out = Vec::new();
+/// Scripted controller input, one timeline per pad.
+#[derive(Default)]
+pub struct InputScript {
+    pub pads: [Vec<(u64, hw::PadState)>; 4],
+}
+
+impl InputScript {
+    /// Set every scripted pad to what its script holds at field `n`. Pads with no script, or
+    /// whose script starts later, are left alone.
+    pub fn apply(&self, n: u64, pads: &mut [hw::PadState; 4]) {
+        for (k, s) in self.pads.iter().enumerate() {
+            if let Some((_, p)) = s.iter().rev().find(|(f, _)| *f <= n) {
+                pads[k] = *p;
+            }
+        }
+    }
+
+    /// The last field any pad's script mentions.
+    pub fn last(&self) -> Option<u64> {
+        self.pads.iter().filter_map(|s| s.last().map(|x| x.0)).max()
+    }
+}
+
+/// "FIELD:KEYS,..." where KEYS is "a+up" and so on. "FIELD:2/a" drives pad 2 (1-based);
+/// without a prefix it is pad 1.
+pub fn parse_input_script(s: &str) -> InputScript {
+    let mut out = InputScript::default();
     for item in s.split(',') {
         let Some((f, keys)) = item.split_once(':') else { continue };
         let Ok(f) = f.trim().parse::<u64>() else { continue };
+        let (pad, keys) = match keys.split_once('/') {
+            Some((n, k)) => match n.trim().parse::<usize>() {
+                Ok(n @ 1..=4) => (n - 1, k),
+                _ => continue,
+            },
+            None => (0, keys),
+        };
         let mut p = hw::PadState { connected: true, buttons: 0, stick_x: 128, stick_y: 128, c_x: 128, c_y: 128, trig_l: 0, trig_r: 0 };
         for k in keys.split('+').map(|k| k.trim().to_ascii_lowercase()) {
             match k.as_str() {
@@ -444,9 +471,11 @@ pub fn parse_input_script(s: &str) -> Vec<(u64, hw::PadState)> {
                 _ => {}
             }
         }
-        out.push((f, p));
+        out.pads[pad].push((f, p));
     }
-    out.sort_by_key(|x| x.0);
+    for s in &mut out.pads {
+        s.sort_by_key(|x| x.0);
+    }
     out
 }
 

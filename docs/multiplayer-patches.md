@@ -89,5 +89,15 @@ and every packet. Each fake GBA takes its buttons from the controller on the sam
      Down R L; status 1, or 2/3 to acknowledge bulk/stream ends; CRC-8 polynomial 0xCD).
    - Types: 5 per-frame sprites/state, 6/7/8 bulk transfer to a target (palette, BG maps, VRAM,
      optionally LZ-compressed), 9 flags, 10/11/12 a 256-byte stream, 13 scene switch.
-3. **Next: the sub-screen renderer.** Decode the bulk transfers and per-frame packets into a GBA
-   picture (tiles, maps, palettes, sprites) per player, shown as a panel.
+3. **Built-in GBA (done).** Instead of reimplementing the client's drawing, `crates/gba` runs the
+   uploaded program itself: an ARM7TDMI interpreter, GBA memory, DMA, interrupts, the display and
+   the JOY BUS registers, with BIOS calls done in Rust. Once the upload finishes, the link hands
+   every JOY command to it (header byte `0xC4` = 1, the JOY BUS boot mode the BIOS sets) and
+   clocks it from the GameCube's time base, so it stays deterministic and is part of save states.
+   `FSA_GBA_LINK_ONLY=1` uses the protocol reimplementation above instead (no picture).
+4. **Panels (done).** The window draws each GBA's screen in the side bars, or in the corners when
+   there is no room. `FSA_GBA_SHOT=N` writes `dumps/gba{port}_{frame}.ppm` every N GBA frames.
+5. **Verified in play.** A 4-player Hyrulean Adventure game reaches Level 1. When P1 leads the
+   group into a house, P1's GBA draws the interior (room, NPC, the four Links, hearts and Force
+   Gem count) while the other GBAs show "Look at the TV screen". Input scripts can drive every
+   pad: `FSA_INPUT="100:2/a,106:2/"` presses A on pad 2.
