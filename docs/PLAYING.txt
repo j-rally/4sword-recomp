@@ -45,12 +45,12 @@ Everyone else:
 2. Start the game, Menu -> Play online -> Join a game (paste code).
 3. You'll see the host's game in a few seconds. Some home internet setups have to go
    through a relay server: then getting the host's game (about 7 MB) can take up to a
-   minute, with a progress bar. Everyone waits for you meanwhile.
+   minute (it shows how many MB have arrived). Everyone waits for you meanwhile.
 
 Then, with everyone in, the host presses Start and picks Hyrulean Adventure (the story)
 or Shadow Battle (fight each other). Choose a file and the number of players. When the
-game asks to create a file on the memory card, pick Yes (it starts on No). Everyone plays their own Link with their own controller,
-and each person's Game Boy Advance screen (inside houses, caves...) shows on their own PC.
+game asks to create a file on the memory card, pick Yes (it starts on No).
+Everyone plays their own Link with their own controller, and each person's Game Boy Advance screen (inside houses, caves...) shows on their own PC.
 
 Good to know:
 - Join at the title screen. If someone joins in the middle of a level, they watch until
