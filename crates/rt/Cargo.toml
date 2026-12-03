@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+snap = { path = "../snap" }
+zstd = "0.13"
 cpu = { path = "../cpu" }
 disc = { path = "../disc" }
 hw = { path = "../hw" }

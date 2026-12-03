@@ -26,6 +26,8 @@ pub trait GpuBackend {
     /// A primitive: `prim` = opcode & 0xF8, `vat` = opcode & 7, raw vertex bytes.
     fn draw(&mut self, ram: &[u8], cp: &CpState, prim: u8, vat: u8, count: u16, data: &[u8]);
     fn invalidate_vertex_cache(&mut self) {}
+    /// Save or load renderer state that came from the guest (registers, texture memory).
+    fn snap(&mut self, _s: &mut snap::Snap) {}
 }
 
 pub struct NullGpu;
@@ -421,5 +423,14 @@ impl Gx {
 impl Default for Gx {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Gx {
+    /// FIFO parser and CP/PE registers. The backend (renderer) state is snapped separately.
+    pub fn snap(&mut self, s: &mut snap::Snap) {
+        s.section("gx");
+        s.field(&mut self.cp.regs);
+        snap::fields!(s, self; buf, rd, need, cp_mmio, pe_ctrl, pe_token, pe_regs, irq_changed);
     }
 }

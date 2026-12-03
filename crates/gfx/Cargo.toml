@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+snap = { path = "../snap" }
 hw = { path = "../hw" }
 wgpu = "30"
 bytemuck = { version = "1", features = ["derive"] }

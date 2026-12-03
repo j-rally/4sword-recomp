@@ -123,6 +123,11 @@ impl Xf {
         let ncol = self.num_colors();
         let ntex = self.num_texgens();
         let dual = self.reg(0x1012) & 1 != 0;
+        // Widescreen: native x maps into a target `pad` pixels wider on each side.
+        let pad = crate::wide_pad() as f32;
+        let half_w = crate::efb_w_total() as f32 / 2.0;
+        let first = out.len();
+        let (mut min_sx, mut max_sx) = (f32::MAX, f32::MIN);
         for v in verts {
             let base = v.pnmtx as usize * 4;
             let pe = self.mul34(base, [v.pos[0], v.pos[1], v.pos[2], 1.0]);
@@ -136,7 +141,9 @@ impl Xf {
             let sx = vx + cx * iw * vw - scr.off_x;
             let sy = vy + cy * iw * vh - scr.off_y;
             let depth = (fz + zr * cz * iw) / 16_777_216.0;
-            let nx = sx / 320.0 - 1.0;
+            min_sx = min_sx.min(sx);
+            max_sx = max_sx.max(sx);
+            let nx = (sx + pad) / half_w - 1.0;
             let ny = 1.0 - sy / 264.0;
             let mut o = OutVertex { pos: [nx * cw, ny * cw, depth * cw, cw], ..Default::default() };
 
@@ -156,6 +163,15 @@ impl Xf {
                 o.tex[t] = self.texgen(t, v, pe, n0, dual);
             }
             out.push(o);
+        }
+        // A 2D draw spanning the whole original screen width (fades, full-screen effects,
+        // redraws of EFB copies) is stretched to the full widescreen width.
+        let sw = crate::SCREEN_W as f32;
+        if pad > 0.0 && ortho && min_sx.abs() <= 2.0 && max_sx >= sw - 2.0 && max_sx <= 642.0 {
+            for o in &mut out[first..] {
+                let sx = (o.pos[0] / o.pos[3] + 1.0) * half_w - pad;
+                o.pos[0] = (sx / (sw / 2.0) - 1.0) * o.pos[3];
+            }
         }
     }
 

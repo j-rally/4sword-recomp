@@ -19,10 +19,19 @@ fn main() {
     let mut headless_fields: Option<u32> = None;
     let mut dump_every: u32 = 0;
     let mut dump_from: u32 = 0;
+    let mut save_at: Vec<(u32, PathBuf)> = Vec::new();
+    let mut load_from: Option<PathBuf> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--headless" => headless_fields = Some(args.next().and_then(|v| v.parse().ok()).unwrap_or(600)),
             "--dump-from" => dump_from = args.next().and_then(|v| v.parse().ok()).unwrap_or(0),
+            // --save-state-at N FILE: save the machine just before field N (headless, repeatable).
+            "--save-state-at" => {
+                let n = args.next().and_then(|v| v.parse().ok()).expect("--save-state-at N FILE");
+                save_at.push((n, PathBuf::from(args.next().expect("--save-state-at N FILE"))));
+            }
+            // --load-state FILE: start from a saved state; field numbering continues from it.
+            "--load-state" => load_from = args.next().map(PathBuf::from),
             "--dump-every" => dump_every = args.next().and_then(|v| v.parse().ok()).unwrap_or(60),
             "--files" => {
                 let d = disc::Disc::open(disc::find_image(".").unwrap()).unwrap();
@@ -68,6 +77,7 @@ fn main() {
     // FSA_CARD overrides the memory card file (automated tests use a scratch card).
     let card = std::env::var_os("FSA_CARD").map(std::path::PathBuf::from).unwrap_or_else(|| base.join("saves").join("MemoryCardA.raw"));
     sys.hw().exi.card_a = Some(hw::exi::card::MemCard::open(card));
+    apply_pokes(&mut sys);
     if headless_fields.is_none() {
         // FSA_SKIP=N (tests): run the first N fields without video or pacing, applying FSA_INPUT,
         // then open the window there.
@@ -87,6 +97,8 @@ fn main() {
         return;
     }
     let scale: u32 = std::env::var("FSA_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
+    // Headless runs stay 4:3 (reference frames) unless FSA_WIDE=1.
+    gfx::set_widescreen(std::env::var("FSA_WIDE").map(|v| v == "1").unwrap_or(false));
     let (device, queue) = gfx::render::headless_device().expect("no GPU adapter");
     let renderer = std::rc::Rc::new(std::cell::RefCell::new(gfx::Renderer::new(device, queue, scale)));
     sys.hw().gx.backend = Box::new(gfx::GpuHandle(renderer.clone()));
@@ -133,7 +145,18 @@ fn main() {
     let script = std::env::var("FSA_INPUT").map(|s| parse_input_script(&s)).unwrap_or_default();
     // Like the window (which always reports pad 1), a controller is plugged in from boot.
     sys.hw().pads[0] = hw::PadState { connected: true, ..hw::PadState::default() };
-    for n in 0..fields {
+    let mut start = 0u32;
+    if let Some(p) = &load_from {
+        let data = std::fs::read(p).expect("read save state");
+        start = read_state_file(&mut sys, &data).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        apply_pokes(&mut sys);
+        eprintln!("loaded state at field {start}");
+    }
+    for n in start..fields {
+        if let Some((_, path)) = save_at.iter().find(|(f, _)| *f == n) {
+            std::fs::write(path, write_state_file(&mut sys, n)).expect("write save state");
+            eprintln!("saved state at field {n} to {}", path.display());
+        }
         if hprof_from == Some(n) {
             hprof = Some(hprof::Profiler::start());
         }
@@ -429,5 +452,35 @@ fn dump_state(sys: &mut rt::System) {
         let lr = c.read32(next + 4);
         eprintln!("  {lr:08X}");
         sp = next;
+    }
+}
+
+/// Save-state file: "FSAF", the field number (u32 LE), then the compressed machine state.
+pub fn write_state_file(sys: &mut rt::System, field: u32) -> Vec<u8> {
+    let mut v = b"FSAF".to_vec();
+    v.extend_from_slice(&field.to_le_bytes());
+    v.extend_from_slice(&sys.save_state_compressed());
+    v
+}
+
+/// Load a file made by `write_state_file`; returns its field number.
+pub fn read_state_file(sys: &mut rt::System, data: &[u8]) -> Result<u32, String> {
+    if data.len() < 8 || &data[..4] != b"FSAF" {
+        return Err("not a save state file".into());
+    }
+    let field = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    sys.load_state_compressed(&data[8..])?;
+    Ok(field)
+}
+
+/// FSA_POKE="80543304=44470000,...": write 32-bit words into RAM after boot (research only).
+fn apply_pokes(sys: &mut rt::System) {
+    let Ok(s) = std::env::var("FSA_POKE") else { return };
+    for kv in s.split(',').filter(|x| !x.is_empty()) {
+        let (a, v) = kv.split_once('=').expect("FSA_POKE addr=value");
+        let a = u32::from_str_radix(a.trim(), 16).expect("hex address");
+        let v = u32::from_str_radix(v.trim(), 16).expect("hex value");
+        sys.cpu.write32(a, v);
+        eprintln!("poke {a:08X} = {v:08X}");
     }
 }

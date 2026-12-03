@@ -16,6 +16,18 @@ pub struct System {
     pub interp_hits: std::collections::HashMap<u32, u64>,
     pub interp_only: bool,
     interp_mimic: bool,
+    /// Identifies the game build: a hash of the boot image and the recompiled entry table.
+    /// Save states and netplay peers must match it.
+    pub fingerprint: u64,
+}
+
+/// Save-state format version: bump when any snapped struct changes.
+pub const STATE_VERSION: u32 = 1;
+const STATE_MAGIC: &[u8; 8] = b"FSASTATE";
+
+/// FNV-1a, for fingerprints.
+fn fnv(h: u64, b: &[u8]) -> u64 {
+    b.iter().fold(h, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01B3))
 }
 
 /// Longest CPU time slice between event checks (cycles).
@@ -138,7 +150,12 @@ impl System {
         if std::env::var_os("FSA_LOG_IDLE").is_some() {
             eprintln!("[rt] {n_idle} idle loops");
         }
+        let mut fp = fnv(0xCBF2_9CE4_8422_2325, &c.ram[..cpu::RAM_SIZE]);
+        for &(a, _) in entries {
+            fp = fnv(fp, &a.to_le_bytes());
+        }
         Ok(System {
+            fingerprint: fp,
             cpu: c,
             table,
             table_base: lo,
@@ -273,5 +290,58 @@ impl System {
                 }
             }
         }
+    }
+
+    /// Serialize the whole machine. Only valid between fields (after `run_field` returns).
+    pub fn save_state(&mut self) -> Vec<u8> {
+        self.cpu.flush_gather();
+        let mut s = snap::Snap::saver();
+        let mut hdr = *STATE_MAGIC;
+        s.bytes(&mut hdr);
+        s.field(&mut STATE_VERSION.clone());
+        s.field(&mut self.fingerprint.clone());
+        self.snap_machine(&mut s);
+        s.into_bytes()
+    }
+
+    /// Restore a state made by `save_state`. On any error the machine is left as it was.
+    pub fn load_state(&mut self, data: Vec<u8>) -> Result<(), String> {
+        if data.len() < 20 || &data[..8] != STATE_MAGIC {
+            return Err("not a save state".into());
+        }
+        let ver = u32::from_le_bytes(data[8..12].try_into().unwrap());
+        if ver != STATE_VERSION {
+            return Err(format!("save state version {ver}, this build reads version {STATE_VERSION}"));
+        }
+        let fp = u64::from_le_bytes(data[12..20].try_into().unwrap());
+        if fp != self.fingerprint {
+            return Err("save state is from a different game build".into());
+        }
+        let backup = self.save_state();
+        let mut s = snap::Snap::loader(data);
+        s.bytes(&mut [0u8; 20]);
+        self.snap_machine(&mut s);
+        if let Err(e) = s.finish() {
+            let mut b = snap::Snap::loader(backup);
+            b.bytes(&mut [0u8; 20]);
+            self.snap_machine(&mut b);
+            return Err(format!("save state could not be loaded: {e}"));
+        }
+        Ok(())
+    }
+
+    fn snap_machine(&mut self, s: &mut snap::Snap) {
+        self.cpu.snap(s);
+        self.hw().snap(s);
+    }
+
+    /// `save_state`, compressed (for files and the network).
+    pub fn save_state_compressed(&mut self) -> Vec<u8> {
+        zstd::bulk::compress(&self.save_state(), 1).expect("zstd")
+    }
+
+    pub fn load_state_compressed(&mut self, data: &[u8]) -> Result<(), String> {
+        let raw = zstd::stream::decode_all(data).map_err(|e| format!("corrupt save state: {e}"))?;
+        self.load_state(raw)
     }
 }

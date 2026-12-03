@@ -22,6 +22,32 @@ pub use render::{Gfx, GfxStats, TexCache};
 pub const EFB_W: u32 = 640;
 pub const EFB_H: u32 = 528;
 
+/// Width of the game's own screen: it renders and displays a 608x448 picture.
+pub const SCREEN_W: u32 = 608;
+
+/// Widescreen: native pixels added on each side of the game's 608-wide screen (0 = original 4:3).
+/// 94 makes its 608x448 picture 16:9 (796x448). The game keeps its coordinate space; vertices
+/// beyond its edges, which the console would clip, land in the extra area instead.
+static WIDE_PAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Turn widescreen on or off. Call before creating the `Renderer`.
+pub fn set_widescreen(on: bool) {
+    WIDE_PAD.store(if on { 94 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Extra native pixels on each side of the EFB.
+pub fn wide_pad() -> u32 {
+    WIDE_PAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Width of the rendered EFB in native pixels (640, or 796 in widescreen).
+pub fn efb_w_total() -> u32 {
+    match wide_pad() {
+        0 => EFB_W,
+        p => SCREEN_W + 2 * p,
+    }
+}
+
 /// GX register state on the emulation thread. Everything that reads guest RAM happens here
 /// (vertex fetch, textures, TLUTs, EFB-copy bookkeeping); transform, batching and all GPU
 /// recording run on a render thread fed through `Packet`s, so they overlap with emulation.
@@ -377,6 +403,33 @@ impl Renderer {
     }
 }
 
+impl Renderer {
+    /// Save or load the guest-visible GX state held by the renderer: BP, XF and texture memory.
+    /// On load the render thread is sent the full XF state and every cached texture is dropped.
+    pub fn snap_state(&mut self, s: &mut snap::Snap) {
+        s.section("gfx");
+        s.field(&mut self.bp);
+        s.field(&mut self.bp_mask);
+        s.field(&mut self.creg_raw);
+        s.field(&mut self.kreg_raw);
+        s.field(&mut self.xf.mem);
+        s.field(&mut self.xf.regs);
+        s.field(&mut self.tmem);
+        if s.is_loading() && s.error().is_none() {
+            for (addr, words) in [(0u16, self.xf.mem.to_vec()), (0x1000, self.xf.regs.to_vec())] {
+                let off = self.pkt.words.len() as u32;
+                self.pkt.words.extend_from_slice(&words);
+                self.pkt.cmds.push(Cmd::Xf { addr, off, len: words.len() as u32 });
+            }
+            self.tc.invalidate_all();
+            self.drain_freed();
+            self.dirty = true;
+            self.open = false;
+            self.send();
+        }
+    }
+}
+
 /// Host time spent in the renderer (decode, transform, batching, EFB copies), for profiling.
 pub static GFX_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -388,6 +441,9 @@ impl Drop for Timed {
 }
 
 impl GpuBackend for GpuHandle {
+    fn snap(&mut self, s: &mut snap::Snap) {
+        self.0.borrow_mut().snap_state(s);
+    }
     fn load_cp(&mut self, _reg: u8, _val: u32) {}
 
     fn load_xf(&mut self, addr: u16, data: &[u32]) {
@@ -623,9 +679,10 @@ impl Back {
                 for (a, b) in pairs {
                     let (p, q) = (v[a], v[b]);
                     let (pw, qw) = (p.pos[3], q.pos[3]);
-                    let dx = (q.pos[0] / qw - p.pos[0] / pw) * 320.0;
+                    let hw = efb_w_total() as f32 / 2.0;
+                    let dx = (q.pos[0] / qw - p.pos[0] / pw) * hw;
                     let dy = (q.pos[1] / qw - p.pos[1] / pw) * 264.0;
-                    let (ox, oy) = if dx.abs() > dy.abs() { (0.0, lw / 2.0 / 264.0) } else { (lw / 2.0 / 320.0, 0.0) };
+                    let (ox, oy) = if dx.abs() > dy.abs() { (0.0, lw / 2.0 / 264.0) } else { (lw / 2.0 / hw, 0.0) };
                     let off = |mut o: OutVertex, s: f32| {
                         o.pos[0] += ox * s * o.pos[3];
                         o.pos[1] += oy * s * o.pos[3];
@@ -638,8 +695,9 @@ impl Back {
             _ => {
                 // points
                 let ps = ((lp >> 8) & 0xFF) as f32 / 6.0;
+                let hw = efb_w_total() as f32 / 2.0;
                 for &p in v.iter() {
-                    let (hx, hy) = (ps / 2.0 / 320.0 * p.pos[3], ps / 2.0 / 264.0 * p.pos[3]);
+                    let (hx, hy) = (ps / 2.0 / hw * p.pos[3], ps / 2.0 / 264.0 * p.pos[3]);
                     let c = |sx: f32, sy: f32| {
                         let mut o = p;
                         o.pos[0] += sx * hx;

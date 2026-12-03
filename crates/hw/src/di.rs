@@ -162,3 +162,20 @@ impl Di {
         self.sr |= SR_TCINT;
     }
 }
+
+impl snap::Field for Pending {
+    fn snap(&mut self, s: &mut snap::Snap) {
+        snap::fields!(s, self; data, imm);
+    }
+    fn blank() -> Self {
+        Pending { data: None, imm: None }
+    }
+}
+
+impl Di {
+    /// The disc itself is not state (the same image is required to load).
+    pub fn snap(&mut self, s: &mut snap::Snap) {
+        s.section("di");
+        snap::fields!(s, self; sr, cvr, cmd, mar, length, cr, immbuf, cfg, pending);
+    }
+}

@@ -994,6 +994,9 @@ impl Dsp {
 }
 
 impl DspCore for Dsp {
+    fn snap(&mut self, s: &mut snap::Snap) {
+        self.snap_state(s);
+    }
     fn debug_dump(&self) {
         let d = |a: usize, b: usize| {
             for r in (a..b).step_by(8) {
@@ -1072,3 +1075,28 @@ pub static PROF_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 #[allow(clippy::declare_interior_mutable_const)]
 const PZ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PROF: [std::sync::atomic::AtomicU64; 4096] = [PZ; 4096];
+
+snap::snap_fields!(Acc { h, m, l });
+snap::snap_fields!(Prod { l, m, h, m2 });
+snap::snap_fields!(Stack { v, n });
+snap::snap_fields!(LoaderState { pending_cmd, iram_mram, iram_addr, iram_len, dram_mram, dram_addr, dram_len });
+
+impl Dsp {
+    pub fn snap_state(&mut self, s: &mut snap::Snap) {
+        s.section("dspregs");
+        snap::fields!(s, self; ar, ix, wr, stacks, ac, ax, prod, sr, cr, pc);
+        s.section("dspmem");
+        snap::fields!(s, self; iram, dram, coef, ifx);
+        s.section("dspmisc");
+        snap::fields!(s, self; cmb, cmb_valid, dmb_hi, dmb, dmb_valid, halted, in_reset, exceptions,
+            ext_int_pending, loader, idle, last_poll, side_effects, last_back, raise_cpu_int, steps);
+        let mut loader_mode = self.boot == Boot::Loader;
+        s.field(&mut loader_mode);
+        if s.is_loading() {
+            self.boot = if loader_mode { Boot::Loader } else { Boot::Running };
+            // Recheck IRAM against the compiled microcode (this build may not have it).
+            self.iram_dirty = true;
+            self.iram_ok = false;
+        }
+    }
+}

@@ -3,7 +3,7 @@
 use crate::tev::{self, ShaderKey, Uniforms, UNIFORM_SIZE};
 use crate::texture as tx;
 use crate::xform::OutVertex;
-use crate::{hash, EFB_H, EFB_W};
+use crate::{efb_w_total, hash, wide_pad, EFB_H, EFB_W, SCREEN_W};
 use rustc_hash::FxHashMap as HashMap;
 use wgpu::util::DeviceExt;
 
@@ -123,6 +123,8 @@ pub struct EfbCopy {
     pub ram_hash: u64,
     checked: u64,
     valid: bool,
+    /// Copied the full width of a widescreen EFB (so the texture is wider than `w`).
+    wide: bool,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -504,7 +506,7 @@ impl Gfx {
     }
 
     fn make_efb(device: &wgpu::Device, scale: u32) -> (wgpu::Texture, wgpu::Texture) {
-        let size = wgpu::Extent3d { width: EFB_W * scale, height: EFB_H * scale, depth_or_array_layers: 1 };
+        let size = wgpu::Extent3d { width: efb_w_total() * scale, height: EFB_H * scale, depth_or_array_layers: 1 };
         let c = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("efb color"),
             size,
@@ -743,9 +745,15 @@ impl Gfx {
         p
     }
 
+    /// Native scissor rectangle -> render-target pixels. In widescreen, a rectangle touching
+    /// the original left or right edge extends to the new edge.
     fn sc_rect(&self, s: [u32; 4]) -> (u32, u32, u32, u32) {
         let k = self.scale;
-        (s[0] * k, s[1] * k, (s[2] - s[0]) * k, (s[3] - s[1]) * k)
+        let pad = wide_pad();
+        let wide = pad > 0;
+        let x0 = if wide && s[0] == 0 { 0 } else { s[0] + pad };
+        let x1 = if wide && s[2] >= SCREEN_W { efb_w_total() } else { (s[2] + pad).min(efb_w_total()) };
+        (x0 * k, s[1] * k, x1.saturating_sub(x0) * k, (s[3] - s[1]) * k)
     }
 
     /// Batches recorded but not yet rendered.
@@ -1055,9 +1063,11 @@ impl Gfx {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.linear) },
             ],
         });
-        // 4:3 box; the 640-pixel-wide active video area spans its full width.
-        let (box_w, box_h) = if tw * 3 > th * 4 { (th as f32 * 4.0 / 3.0, th as f32) } else { (tw as f32, tw as f32 * 3.0 / 4.0) };
-        let pic_w = box_w * (vis_w as f32 / 640.0).min(1.0);
+        // 4:3 box (wider in widescreen); 640 native pixels of active video span 4:3 of it.
+        let wf = (vis_w as f32 / 640.0).max(1.0);
+        let aspect = 4.0 / 3.0 * wf;
+        let (box_w, box_h) = if tw as f32 > th as f32 * aspect { (th as f32 * aspect, th as f32) } else { (tw as f32, tw as f32 / aspect) };
+        let pic_w = box_w * (vis_w as f32 / (640.0 * wf)).min(1.0);
         let pic_h = box_h * (vis_h as f32 / 480.0).min(1.0);
         let x0 = (tw as f32 - pic_w) / 2.0;
         let y0 = (th as f32 - pic_h) / 2.0;
@@ -1257,6 +1267,13 @@ impl TexCache {
         id
     }
 
+    /// Forget every texture and EFB copy (after a save state is loaded: they belong to another
+    /// timeline). Textures are decoded again from RAM; copies reappear when the game makes them.
+    pub fn invalidate_all(&mut self) {
+        let ids: Vec<u64> = self.cache.drain().map(|(_, e)| e.id).chain(self.copies.drain().map(|(_, c)| c.id)).chain(self.xfbs.drain().map(|(_, c)| c.id)).chain(self.ram_xfb.take()).collect();
+        self.freed.extend(ids.into_iter().filter(|&id| id != self.dummy));
+    }
+
     /// BP 0x52: copy the EFB to a texture or the XFB, optionally clearing it.
     pub fn efb_copy(&mut self, ram: &[u8], bp: &[u32], v: u32) -> CopyCmd {
         let src = bp[0x49];
@@ -1273,12 +1290,13 @@ impl TexCache {
         let k = self.scale;
         let half = v & (1 << 9) != 0 && !to_xfb;
         let (dw, dh) = if half { (w / 2, h / 2) } else { (w, h) };
-        let rect = [
-            x as f32 / EFB_W as f32,
-            y as f32 / EFB_H as f32,
-            (x + w) as f32 / EFB_W as f32,
-            (y + h) as f32 / EFB_H as f32,
-        ];
+        // Widescreen: a copy of the whole original width takes the whole wider EFB.
+        let pad = wide_pad();
+        let tw = efb_w_total() as f32;
+        let wide = pad > 0 && x == 0 && w >= SCREEN_W;
+        let (u0, u1) = if wide { (0.0, 1.0) } else { ((x + pad) as f32 / tw, (x + w + pad) as f32 / tw) };
+        let rect = [u0, y as f32 / EFB_H as f32, u1, (y + h) as f32 / EFB_H as f32];
+        let dpad = if !wide { 0 } else if half { pad / 2 } else { pad };
         let fmt_bits = (v >> 3) & 15;
         let real_fmt = fmt_bits / 2 + (fmt_bits & 1) * 8;
         let intensity = (v >> 15) & 1;
@@ -1309,12 +1327,12 @@ impl TexCache {
         let a = dest as usize;
         let ram_hash = if a + ram_len <= ram.len() { hash(&ram[a..a + ram_len]) } else { 0 };
         let map = if to_xfb { &mut self.xfbs } else { &mut self.copies };
-        let reuse = map.get(&dest).filter(|c| c.w == dw && c.h == key_h).map(|c| c.id);
+        let reuse = map.get(&dest).filter(|c| c.w == dw && c.h == key_h && c.wide == wide).map(|c| c.id);
         let id = match reuse {
             Some(id) if self.texs.lock().unwrap().contains_key(&id) => id,
-            _ => self.render_target(dw * k, dh * k),
+            _ => self.render_target((dw + 2 * dpad) * k, dh * k),
         };
-        let entry = EfbCopy { id, w: dw, h: key_h, ram_len, ram_hash, checked: 0, valid: false };
+        let entry = EfbCopy { id, w: dw, h: key_h, ram_len, ram_hash, checked: 0, valid: false, wide };
         if to_xfb {
             self.xfbs.insert(dest, entry);
             self.stats.xfb_copies += 1;
@@ -1343,7 +1361,8 @@ impl TexCache {
             if addr >= a && (addr as usize) < a as usize + c.ram_len.max(1) {
                 let s = a as usize;
                 if s + c.ram_len <= ram.len() && hash(&ram[s..s + c.ram_len]) == c.ram_hash {
-                    found = Some((c.id, c.w, c.h));
+                    // A widescreen copy shows its extra width too.
+                    found = Some((c.id, if c.wide { c.w + 2 * wide_pad() } else { c.w }, c.h));
                     if a == addr {
                         break;
                     }

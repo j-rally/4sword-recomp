@@ -133,6 +133,9 @@ impl App {
         eprintln!("display {}x{} @ {hz:.2} Hz, {:?}, {}", size.width, size.height, present_mode, if locked { "one field per refresh" } else { "timed at 59.94 Hz" });
 
         let scale = self.cfg.u32("video.internal_scale", 4).clamp(1, 8);
+        // FSA_WIDE=0/1 overrides the config (tests).
+        let wide = std::env::var("FSA_WIDE").map(|v| v == "1").unwrap_or_else(|_| self.cfg.bool("video.widescreen"));
+        gfx::set_widescreen(wide);
         let r = Rc::new(RefCell::new(gfx::Renderer::new(device.clone(), queue, scale)));
         self.sys.hw().gx.backend = Box::new(gfx::GpuHandle(r.clone()));
         self.renderer = Some(r);

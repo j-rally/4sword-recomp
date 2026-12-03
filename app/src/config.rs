@@ -8,6 +8,7 @@ pub const DEFAULT: &str = r#"# Four Swords Adventures - settings
 [video]
 fullscreen = false       # borderless fullscreen (F11 or Alt+Enter toggles)
 internal_scale = 4       # render at N x 640x528 (4 = 2560x2112, supersampled to your screen)
+widescreen = true        # 16:9: shows more of the world at the sides (false = original 4:3)
 vsync = true
 
 [audio]

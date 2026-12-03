@@ -127,3 +127,10 @@ impl Default for Vi {
         Self::new()
     }
 }
+
+impl Vi {
+    pub fn snap(&mut self, s: &mut snap::Snap) {
+        s.section("vi");
+        snap::fields!(s, self; regs, vct, line_cycles, last_line_time);
+    }
+}

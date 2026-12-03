@@ -25,6 +25,8 @@ pub trait DspCore {
     fn dsp_mail(&self) -> Option<u32>;
     /// Debug output of internal state.
     fn debug_dump(&self) {}
+    /// Save or load the DSP core.
+    fn snap(&mut self, s: &mut snap::Snap);
 }
 
 #[derive(Default)]
@@ -408,6 +410,12 @@ pub struct NullDsp {
 }
 
 impl DspCore for NullDsp {
+    fn snap(&mut self, s: &mut snap::Snap) {
+        let mut out: Vec<u32> = self.out.iter().copied().collect();
+        s.field(&mut out);
+        self.out = out.into();
+        s.field(&mut self.inbox);
+    }
     fn cpu_mail(&mut self, mail: u32) {
         if self.log < 64 {
             self.log += 1;
@@ -433,5 +441,18 @@ impl DspCore for NullDsp {
     }
     fn dsp_mail(&self) -> Option<u32> {
         self.out.front().copied()
+    }
+}
+
+impl Audio {
+    pub fn snap(&mut self, s: &mut snap::Snap) {
+        s.section("ai");
+        snap::fields!(s, self; aicr, aivr, aiscnt, aiit, scnt_time, mbox_cpu_hi, csr, ar_size, ar_mode,
+            ar_refresh, ar_mm, ar_ar, ar_cnt, ai_dma_start, ai_dma_ctrl, ai_cur_addr, ai_cur_left,
+            ai_running, dsp_running, last_dsp_time);
+        s.section("aram");
+        s.field(&mut self.aram);
+        s.section("dsp");
+        self.core.snap(s);
     }
 }

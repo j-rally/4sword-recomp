@@ -343,3 +343,30 @@ impl Bus for Hw {
         self
     }
 }
+
+impl snap::Field for PadState {
+    fn snap(&mut self, s: &mut snap::Snap) {
+        snap::fields!(s, self; connected, buttons, stick_x, stick_y, c_x, c_y, trig_l, trig_r);
+    }
+    fn blank() -> Self {
+        PadState::default()
+    }
+}
+
+impl Hw {
+    /// Save or load all device state, including the renderer's guest-visible state and the DSP.
+    /// Host-side output (`io`) is not state: it is consumed every field.
+    pub fn snap(&mut self, s: &mut snap::Snap) {
+        s.section("pi");
+        snap::fields!(s, self; pi_intsr, pi_intmr, pi_fifo_base, pi_fifo_end, pi_fifo_wptr, mi, pads);
+        self.vi.snap(s);
+        self.di.snap(s);
+        self.si.snap(s);
+        self.exi.snap(s);
+        self.ai.snap(s);
+        self.gx.snap(s);
+        s.section("gpu");
+        self.gx.backend.snap(s);
+        s.section("end");
+    }
+}

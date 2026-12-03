@@ -206,3 +206,10 @@ impl Default for Si {
         Self::new()
     }
 }
+
+impl Si {
+    pub fn snap(&mut self, s: &mut snap::Snap) {
+        s.section("si");
+        snap::fields!(s, self; outbuf, inbuf, poll, comcsr, sr, exilk, buf, busy, pending_reply);
+    }
+}

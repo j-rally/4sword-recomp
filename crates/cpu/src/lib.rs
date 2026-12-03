@@ -490,3 +490,40 @@ impl Default for Cpu {
         Self::new()
     }
 }
+
+impl Cpu {
+    /// Save or load all guest CPU state (not the bus: the embedder snaps that).
+    /// Write-gather bytes must be flushed first; state is only taken between slices.
+    pub fn snap(&mut self, s: &mut snap::Snap) {
+        s.section("cpu");
+        s.field(&mut self.gpr);
+        s.field(&mut self.fpr);
+        s.field(&mut self.pc);
+        s.field(&mut self.lr);
+        s.field(&mut self.ctr);
+        s.field(&mut self.cr);
+        s.field(&mut self.xer);
+        s.field(&mut self.msr);
+        s.field(&mut self.fpscr);
+        s.field(&mut self.spr);
+        s.field(&mut self.sr);
+        s.field(&mut self.reserve);
+        s.field(&mut self.reserve_addr);
+        s.field(&mut self.gather);
+        s.field(&mut self.gather_n);
+        s.field(&mut self.downcount);
+        s.field(&mut self.slice);
+        s.field(&mut self.time_base);
+        s.field(&mut self.tb_offset);
+        s.field(&mut self.dec_value);
+        s.field(&mut self.dec_time);
+        s.field(&mut self.dec_gen);
+        s.field(&mut self.ext_irq);
+        s.field(&mut self.dec_pending);
+        s.section("sched");
+        s.field(&mut self.sched);
+        s.section("ram");
+        s.field(&mut self.ram);
+        s.field(&mut self.lc);
+    }
+}

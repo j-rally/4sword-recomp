@@ -4,5 +4,6 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+snap = { path = "../snap" }
 cpu = { path = "../cpu" }
 disc = { path = "../disc" }

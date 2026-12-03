@@ -203,3 +203,12 @@ impl MemCard {
         }
     }
 }
+
+impl MemCard {
+    /// Contents and protocol state. Loading does not mark the card dirty: the file on disk is only
+    /// rewritten if the game writes to the card again.
+    pub fn snap(&mut self, s: &mut snap::Snap) {
+        s.section("card");
+        snap::fields!(s, self; data, cmd, status, irq, int_enable, read_pos);
+    }
+}

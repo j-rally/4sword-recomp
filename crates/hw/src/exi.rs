@@ -29,8 +29,20 @@ pub struct IplDevice {
     rtc_base: u32,
 }
 
+static TIME_OVERRIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Boot with this clock (seconds since 1970) instead of the wall clock: netplay peers all use
+/// the host's, so the game's clock and anything derived from it agree. 0 restores the wall clock.
+pub fn set_time_override(unix_secs: u64) {
+    TIME_OVERRIDE.store(unix_secs, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Wall-clock seconds since 1970, or a fixed time when FSA_FIXED_TIME is set (deterministic test runs).
 pub fn unix_now() -> u64 {
+    let o = TIME_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if o != 0 {
+        return o;
+    }
     if std::env::var_os("FSA_FIXED_TIME").is_some() {
         return 1_700_000_000;
     }
@@ -282,5 +294,25 @@ impl Exi {
 impl Default for Exi {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Exi {
+    /// The memory card's contents are included: the game caches card state, so they must match.
+    pub fn snap(&mut self, s: &mut snap::Snap) {
+        s.section("exi");
+        for c in &mut self.ch {
+            snap::fields!(s, c; csr, mar, len, cr, data);
+        }
+        let d = &mut self.ipl;
+        snap::fields!(s, d; cmd, cmd_bytes, cmd_acc, pos, sram, rtc_base);
+        let mut has = self.card_a.is_some();
+        s.field(&mut has);
+        if has != self.card_a.is_some() {
+            s.fail("the state has a memory card in slot A and this setup does not, or the reverse".into());
+        }
+        if let Some(c) = &mut self.card_a {
+            c.snap(s);
+        }
     }
 }
