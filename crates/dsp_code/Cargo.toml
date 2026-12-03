@@ -1,0 +1,7 @@
+[package]
+name = "dsp_code"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dsp = { path = "../dsp" }

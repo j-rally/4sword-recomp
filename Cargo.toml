@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/disc", "crates/cpu", "crates/recomp", "crates/game_code", "crates/hw", "crates/dsp", "crates/dsp_code", "crates/gfx", "crates/rt", "app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+debug = 1
+codegen-units = 16
+
+# The generated game code is huge: maximise parallel codegen for it.
+[profile.dev.package.game_code]
+codegen-units = 256
+[profile.release.package.game_code]
+codegen-units = 256
+
+[profile.release.package.dsp]
+codegen-units = 1

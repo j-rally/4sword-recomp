@@ -1,0 +1,8 @@
+[package]
+name = "hw"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cpu = { path = "../cpu" }
+disc = { path = "../disc" }

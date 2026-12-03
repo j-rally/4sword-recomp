@@ -1,0 +1,7 @@
+[package]
+name = "game_code"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cpu = { path = "../cpu" }

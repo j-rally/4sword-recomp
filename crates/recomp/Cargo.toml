@@ -1,0 +1,9 @@
+[package]
+name = "recomp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+disc = { path = "../disc" }
+cpu = { path = "../cpu" }
+ppc750cl = "0.3"

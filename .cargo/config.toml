@@ -1,0 +1,3 @@
+# Built for the machine it runs on: gives hardware FMA (needed for exact fmadd semantics at speed).
+[build]
+rustflags = ["-C", "target-cpu=native"]

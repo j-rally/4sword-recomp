@@ -1,0 +1,6 @@
+[package]
+name = "disc"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

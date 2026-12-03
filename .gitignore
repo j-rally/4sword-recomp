@@ -1,0 +1,10 @@
+/target
+# The user's disc image and anything derived from the game's code or data stays local.
+*.ciso
+*.iso
+*.gcm
+*.dol
+/crates/game_code/src/gen/
+/saves/
+/dumps/
+/crates/dsp_code/src/gen.rs

@@ -1,0 +1,12 @@
+[package]
+name = "rt"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cpu = { path = "../cpu" }
+disc = { path = "../disc" }
+hw = { path = "../hw" }
+game_code = { path = "../game_code" }
+dsp = { path = "../dsp" }
+dsp_code = { path = "../dsp_code" }
