@@ -1,0 +1,6 @@
+[package]
+name = "netplay"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

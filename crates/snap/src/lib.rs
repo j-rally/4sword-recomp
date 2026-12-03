@@ -9,14 +9,16 @@ pub struct Snap {
     pos: usize,
     loading: bool,
     error: Option<String>,
+    /// Format version of the stream (set by the owner; lets newer code read older states).
+    pub version: u32,
 }
 
 impl Snap {
     pub fn saver() -> Snap {
-        Snap { buf: Vec::with_capacity(48 << 20), pos: 0, loading: false, error: None }
+        Snap { buf: Vec::with_capacity(48 << 20), pos: 0, loading: false, error: None, version: u32::MAX }
     }
     pub fn loader(buf: Vec<u8>) -> Snap {
-        Snap { buf, pos: 0, loading: true, error: None }
+        Snap { buf, pos: 0, loading: true, error: None, version: u32::MAX }
     }
     pub fn is_loading(&self) -> bool {
         self.loading

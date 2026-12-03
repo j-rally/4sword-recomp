@@ -172,7 +172,8 @@ impl App {
         self.last_field = if now - self.last_field > period * 10 { now } else { (self.last_field + min).max(now - period * 4) };
 
         // Input -> pad 1
-        self.sys.hw().pads[0] = self.input.poll();
+        let local = self.input.poll();
+        self.sys.hw().pads = local;
         // A test script drives the pads until its last entry; the real controller takes over after.
         if self.script.last().map(|f| self.fields <= f).unwrap_or(false) {
             self.script.apply(self.fields, &mut self.sys.hw().pads);
@@ -188,8 +189,10 @@ impl App {
             let rate = hw.io.audio_rate;
             let samples = std::mem::take(&mut hw.io.audio);
             self.audio.push(&samples, rate);
-            let rumble = hw.si.rumble()[0];
-            self.input.set_rumble(rumble);
+            let rumble = hw.si.rumble();
+            for k in 0..4 {
+                self.input.set_rumble(k, rumble[k]);
+            }
         }
         let Some(r) = self.renderer.clone() else { return };
         let t_end = Instant::now();

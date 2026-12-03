@@ -22,7 +22,9 @@ pub struct System {
 }
 
 /// Save-state format version: bump when any snapped struct changes.
-pub const STATE_VERSION: u32 = 3;
+pub const STATE_VERSION: u32 = 4;
+/// The oldest save-state version this build still reads.
+const STATE_VERSION_MIN: u32 = 3;
 const STATE_MAGIC: &[u8; 8] = b"FSASTATE";
 
 /// FNV-1a, for fingerprints.
@@ -296,6 +298,7 @@ impl System {
     pub fn save_state(&mut self) -> Vec<u8> {
         self.cpu.flush_gather();
         let mut s = snap::Snap::saver();
+        s.version = STATE_VERSION;
         let mut hdr = *STATE_MAGIC;
         s.bytes(&mut hdr);
         s.field(&mut STATE_VERSION.clone());
@@ -310,7 +313,7 @@ impl System {
             return Err("not a save state".into());
         }
         let ver = u32::from_le_bytes(data[8..12].try_into().unwrap());
-        if ver != STATE_VERSION {
+        if !(STATE_VERSION_MIN..=STATE_VERSION).contains(&ver) {
             return Err(format!("save state version {ver}, this build reads version {STATE_VERSION}"));
         }
         let fp = u64::from_le_bytes(data[12..20].try_into().unwrap());
@@ -319,10 +322,12 @@ impl System {
         }
         let backup = self.save_state();
         let mut s = snap::Snap::loader(data);
+        s.version = ver;
         s.bytes(&mut [0u8; 20]);
         self.snap_machine(&mut s);
         if let Err(e) = s.finish() {
             let mut b = snap::Snap::loader(backup);
+            b.version = STATE_VERSION;
             b.bytes(&mut [0u8; 20]);
             self.snap_machine(&mut b);
             return Err(format!("save state could not be loaded: {e}"));

@@ -70,16 +70,36 @@ fn key(name: &str) -> Option<KeyCode> {
     })
 }
 
+/// Menu navigation from any controller or the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nav {
+    Up,
+    Down,
+    Left,
+    Right,
+    Accept,
+    Back,
+    /// The menu button (View/Back on a controller, Esc on the keyboard).
+    Menu,
+}
+
 pub struct Input {
     gilrs: Option<Gilrs>,
-    active: Option<GamepadId>,
+    /// Which controller plays each player slot on this PC.
+    slots: [Option<GamepadId>; 4],
+    /// How many players play on this PC (1 = whichever controller was used last is player 1).
+    pub local_players: usize,
     pad_map: Vec<(Button, u16)>,
     key_map: Vec<(KeyCode, u16)>,
     pub keys: HashSet<KeyCode>,
     deadzone: f32,
     rumble_enabled: bool,
-    rumble: Option<(GamepadId, Effect)>,
-    rumbling: bool,
+    rumble: [Option<(GamepadId, Effect)>; 4],
+    rumbling: [bool; 4],
+    /// Navigation events since the last `take_nav`.
+    nav: Vec<Nav>,
+    /// Stick direction last seen per controller (for one Nav event per push).
+    stick_dir: Vec<(GamepadId, Option<Nav>)>,
 }
 
 impl Input {
@@ -107,59 +127,169 @@ impl Input {
         }
         let mut s = Input {
             gilrs,
-            active: None,
+            slots: [None; 4],
+            local_players: cfg.u32("players.local", 1).clamp(1, 4) as usize,
             pad_map,
             key_map,
             keys: HashSet::new(),
             deadzone: cfg.f32("controller.deadzone", 0.12).clamp(0.0, 0.9),
             rumble_enabled: cfg.bool("controller.rumble"),
-            rumble: None,
-            rumbling: false,
+            rumble: Default::default(),
+            rumbling: [false; 4],
+            nav: Vec::new(),
+            stick_dir: Vec::new(),
         };
-        s.pick_pad();
+        s.fill_slots();
         s
     }
 
-    fn pick_pad(&mut self) {
+    /// Give empty player slots to connected controllers that have none (in connection order).
+    fn fill_slots(&mut self) {
         let Some(g) = &self.gilrs else { return };
-        if self.active.map(|id| g.connected_gamepad(id).is_some()).unwrap_or(false) {
-            return;
+        for k in 0..4 {
+            if let Some(id) = self.slots[k] {
+                if g.connected_gamepad(id).is_none() {
+                    self.slots[k] = None;
+                    self.rumble[k] = None;
+                }
+            }
         }
-        self.active = g.gamepads().find(|(_, p)| p.is_connected()).map(|(id, p)| {
-            eprintln!("controller: {}", p.name());
-            id
-        });
-        self.rumble = None;
+        for (id, p) in g.gamepads() {
+            if !p.is_connected() || self.slots.contains(&Some(id)) {
+                continue;
+            }
+            if let Some(k) = (0..self.local_players).find(|&k| self.slots[k].is_none()) {
+                eprintln!("controller {}: player {}", p.name(), k + 1);
+                self.slots[k] = Some(id);
+            }
+        }
     }
 
-    /// A force-feedback effect exists for the active controller (rumble works).
+    /// Names of the controllers playing each local slot (for the menu).
+    pub fn slot_names(&self) -> [Option<String>; 4] {
+        let mut out: [Option<String>; 4] = Default::default();
+        if let Some(g) = &self.gilrs {
+            for k in 0..4 {
+                out[k] = self.slots[k].and_then(|id| g.connected_gamepad(id)).map(|p| p.name().to_string());
+            }
+        }
+        out
+    }
+
+    pub fn set_local_players(&mut self, n: usize) {
+        self.local_players = n.clamp(1, 4);
+        for k in self.local_players..4 {
+            self.slots[k] = None;
+            self.rumble[k] = None;
+        }
+        self.fill_slots();
+    }
+
+    /// Swap two players' controllers (menu).
+    pub fn swap_slots(&mut self, a: usize, b: usize) {
+        self.slots.swap(a, b);
+        self.rumble.swap(a, b);
+    }
+
+    /// A force-feedback effect exists for player 1's controller (rumble works).
     pub fn rumble_active(&self) -> bool {
-        self.rumble.is_some()
+        self.rumble[0].is_some()
     }
 
     pub fn has_pad(&self) -> bool {
-        self.active.is_some()
+        self.slots[0].is_some()
     }
 
-    pub fn poll(&mut self) -> PadState {
+    pub fn take_nav(&mut self) -> Vec<Nav> {
+        std::mem::take(&mut self.nav)
+    }
+
+    /// A key went down (window events): menu keys become navigation.
+    pub fn key_nav(&mut self, k: KeyCode) {
+        let n = match k {
+            KeyCode::ArrowUp => Nav::Up,
+            KeyCode::ArrowDown => Nav::Down,
+            KeyCode::ArrowLeft => Nav::Left,
+            KeyCode::ArrowRight => Nav::Right,
+            KeyCode::Enter | KeyCode::Space => Nav::Accept,
+            KeyCode::Backspace => Nav::Back,
+            KeyCode::Escape | KeyCode::F1 => Nav::Menu,
+            _ => return,
+        };
+        self.nav.push(n);
+    }
+
+    /// Read every controller: the pads of the local players (slot 0 also takes the keyboard).
+    pub fn poll(&mut self) -> [PadState; 4] {
         if let Some(g) = &mut self.gilrs {
             let mut changed = false;
             while let Some(ev) = g.next_event() {
-                if matches!(ev.event, gilrs::EventType::Connected | gilrs::EventType::Disconnected) {
-                    changed = true;
-                }
-                // Any button press makes that controller the active one.
-                if let gilrs::EventType::ButtonPressed(..) = ev.event {
-                    if self.active != Some(ev.id) {
-                        self.active = Some(ev.id);
-                        self.rumble = None;
+                match ev.event {
+                    gilrs::EventType::Connected | gilrs::EventType::Disconnected => changed = true,
+                    gilrs::EventType::ButtonPressed(b, _) => {
+                        let n = match b {
+                            Button::DPadUp => Some(Nav::Up),
+                            Button::DPadDown => Some(Nav::Down),
+                            Button::DPadLeft => Some(Nav::Left),
+                            Button::DPadRight => Some(Nav::Right),
+                            Button::South => Some(Nav::Accept),
+                            Button::East => Some(Nav::Back),
+                            Button::Select => Some(Nav::Menu),
+                            _ => None,
+                        };
+                        self.nav.extend(n);
+                        // With one local player, the controller used last plays.
+                        if self.local_players == 1 && self.slots[0] != Some(ev.id) {
+                            self.slots[0] = Some(ev.id);
+                            self.rumble[0] = None;
+                        } else if !self.slots.contains(&Some(ev.id)) {
+                            if let Some(k) = (0..self.local_players).find(|&k| self.slots[k].is_none()) {
+                                self.slots[k] = Some(ev.id);
+                            }
+                        }
                     }
+                    _ => {}
                 }
             }
             if changed {
-                self.pick_pad();
+                self.fill_slots();
             }
         }
+        // Stick pushes navigate menus too.
+        if let Some(g) = &self.gilrs {
+            for (id, gp) in g.gamepads() {
+                let (x, y) = (gp.value(Axis::LeftStickX), gp.value(Axis::LeftStickY));
+                let d = if y > 0.6 {
+                    Some(Nav::Up)
+                } else if y < -0.6 {
+                    Some(Nav::Down)
+                } else if x < -0.6 {
+                    Some(Nav::Left)
+                } else if x > 0.6 {
+                    Some(Nav::Right)
+                } else {
+                    None
+                };
+                let prev = match self.stick_dir.iter_mut().find(|(i, _)| *i == id) {
+                    Some(e) => std::mem::replace(&mut e.1, d),
+                    None => {
+                        self.stick_dir.push((id, d));
+                        None
+                    }
+                };
+                if d.is_some() && d != prev {
+                    self.nav.push(d.unwrap());
+                }
+            }
+        }
+        let mut out = [PadState::default(); 4];
+        for k in 0..self.local_players {
+            out[k] = self.pad(k);
+        }
+        out
+    }
+
+    fn pad(&self, slot: usize) -> PadState {
         let mut p = PadState { connected: true, ..PadState::default() };
         let mut sx = 0.0f32;
         let mut sy = 0.0f32;
@@ -167,7 +297,7 @@ impl Input {
         let mut cy = 0.0f32;
         let mut tl = 0.0f32;
         let mut tr = 0.0f32;
-        if let (Some(g), Some(id)) = (&self.gilrs, self.active) {
+        if let (Some(g), Some(id)) = (&self.gilrs, self.slots[slot]) {
             if let Some(gp) = g.connected_gamepad(id) {
                 for &(b, bit) in &self.pad_map {
                     if gp.is_pressed(b) {
@@ -202,29 +332,30 @@ impl Input {
                 }
             }
         }
-        // Keyboard
-        for &(k, bit) in &self.key_map {
-            if self.keys.contains(&k) {
-                p.buttons |= bit;
-                if bit == GC_L {
-                    tl = 1.0;
-                }
-                if bit == GC_R {
-                    tr = 1.0;
+        if slot == 0 {
+            for &(k, bit) in &self.key_map {
+                if self.keys.contains(&k) {
+                    p.buttons |= bit;
+                    if bit == GC_L {
+                        tl = 1.0;
+                    }
+                    if bit == GC_R {
+                        tr = 1.0;
+                    }
                 }
             }
-        }
-        let kd = |a: KeyCode, b: KeyCode| -> f32 { (self.keys.contains(&b) as i32 - self.keys.contains(&a) as i32) as f32 };
-        let (kx, ky) = (kd(KeyCode::ArrowLeft, KeyCode::ArrowRight), kd(KeyCode::ArrowDown, KeyCode::ArrowUp));
-        if kx != 0.0 || ky != 0.0 {
-            let n = (kx * kx + ky * ky).sqrt();
-            sx = kx / n;
-            sy = ky / n;
-        }
-        let (kx, ky) = (kd(KeyCode::KeyJ, KeyCode::KeyL), kd(KeyCode::KeyK, KeyCode::KeyI));
-        if kx != 0.0 || ky != 0.0 {
-            cx = kx;
-            cy = ky;
+            let kd = |a: KeyCode, b: KeyCode| -> f32 { (self.keys.contains(&b) as i32 - self.keys.contains(&a) as i32) as f32 };
+            let (kx, ky) = (kd(KeyCode::ArrowLeft, KeyCode::ArrowRight), kd(KeyCode::ArrowDown, KeyCode::ArrowUp));
+            if kx != 0.0 || ky != 0.0 {
+                let n = (kx * kx + ky * ky).sqrt();
+                sx = kx / n;
+                sy = ky / n;
+            }
+            let (kx, ky) = (kd(KeyCode::KeyJ, KeyCode::KeyL), kd(KeyCode::KeyK, KeyCode::KeyI));
+            if kx != 0.0 || ky != 0.0 {
+                cx = kx;
+                cy = ky;
+            }
         }
         // Digital L/R click at the end of the trigger travel, like the real controller.
         if tl > 0.85 {
@@ -254,14 +385,14 @@ impl Input {
         p
     }
 
-    pub fn set_rumble(&mut self, on: bool) {
+    pub fn set_rumble(&mut self, slot: usize, on: bool) {
         let on = on && self.rumble_enabled;
-        if on == self.rumbling {
+        if on == self.rumbling[slot] {
             return;
         }
-        self.rumbling = on;
-        let (Some(g), Some(id)) = (&mut self.gilrs, self.active) else { return };
-        if self.rumble.as_ref().map(|(i, _)| *i != id).unwrap_or(true) {
+        self.rumbling[slot] = on;
+        let (Some(g), Some(id)) = (&mut self.gilrs, self.slots[slot]) else { return };
+        if self.rumble[slot].as_ref().map(|(i, _)| *i != id).unwrap_or(true) {
             let supported = g.connected_gamepad(id).map(|p| p.is_ff_supported()).unwrap_or(false);
             if !supported {
                 return;
@@ -281,11 +412,11 @@ impl Input {
                 .gamepads(&[id])
                 .finish(g);
             match effect {
-                Ok(e) => self.rumble = Some((id, e)),
+                Ok(e) => self.rumble[slot] = Some((id, e)),
                 Err(_) => return,
             }
         }
-        if let Some((_, e)) = &self.rumble {
+        if let Some((_, e)) = &self.rumble[slot] {
             let _ = if on { e.play() } else { e.stop() };
         }
     }

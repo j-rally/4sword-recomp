@@ -15,6 +15,9 @@ pub struct Si {
     pending_reply: Option<(usize, Vec<u8>, bool)>,
     /// Game Boy Advances on the ports that have one.
     pub gba: [Option<crate::gba::GbaLink>; 4],
+    /// Ports (bit per port) with a Game Boy Advance plugged in instead of a controller. Part of
+    /// the machine state: netplay changes it at a set field on every peer.
+    pub gba_mask: u8,
 }
 
 const CSR_TCINT: u32 = 1 << 31;
@@ -40,17 +43,9 @@ fn log_rumble() -> bool {
     *ON.get_or_init(|| std::env::var_os("FSA_LOG_RUMBLE").is_some())
 }
 
-/// Ports (bit per port) that answer as a Game Boy Advance (research only). Starts from
-/// FSA_FAKE_GBA="1,2" (0-based ports); serve mode can change it.
-pub static FAKE_GBA: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0xFF);
-fn fake_gba(ch: usize) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
-    let mut m = FAKE_GBA.load(Relaxed);
-    if m == 0xFF {
-        m = std::env::var("FSA_FAKE_GBA").map(|v| v.split(',').filter_map(|x| x.trim().parse::<u8>().ok()).fold(0, |m, p| m | 1 << p)).unwrap_or(0);
-        FAKE_GBA.store(m, Relaxed);
-    }
-    m & (1 << ch) != 0
+/// The ports that answer as a Game Boy Advance at power-on: FSA_FAKE_GBA="0,1" (0-based ports).
+fn env_gba_mask() -> u8 {
+    std::env::var("FSA_FAKE_GBA").map(|v| v.split(',').filter_map(|x| x.trim().parse::<u8>().ok()).filter(|&p| p < 4).fold(0, |m, p| m | 1 << p)).unwrap_or(0)
 }
 
 pub fn pad_words(p: &PadState) -> (u32, u32) {
@@ -62,7 +57,7 @@ pub fn pad_words(p: &PadState) -> (u32, u32) {
 
 impl Si {
     pub fn new() -> Si {
-        Si { outbuf: [0; 4], inbuf: [(0, 0); 4], poll: 0, comcsr: 0, sr: 0, exilk: 0, buf: [0; 128], busy: false, pending_reply: None, gba: Default::default() }
+        Si { outbuf: [0; 4], inbuf: [(0, 0); 4], poll: 0, comcsr: 0, sr: 0, exilk: 0, buf: [0; 128], busy: false, pending_reply: None, gba: Default::default(), gba_mask: env_gba_mask() }
     }
 
     pub fn irq(&self) -> bool {
@@ -93,7 +88,7 @@ impl Si {
             if !en {
                 continue;
             }
-            if pads[ch].connected && !fake_gba(ch) {
+            if pads[ch].connected && self.gba_mask & (1 << ch) == 0 {
                 self.inbuf[ch] = pad_words(&pads[ch]);
                 self.sr &= !norep_bit(ch);
             } else {
@@ -177,7 +172,7 @@ impl Si {
         let out_len = match (self.comcsr >> 16) & 0x7F { 0 => 128, n => n as usize };
         let cmd = self.buf[0];
         let p = &pads[ch];
-        let reply: Option<Vec<u8>> = if fake_gba(ch) {
+        let reply: Option<Vec<u8>> = if self.gba_mask & (1 << ch) != 0 {
             if (cmd == 0xFF || cmd == 0x14) && std::env::var_os("FSA_GBA_STACK").is_some() {
                 eprintln!("[gba{ch}] cmd {cmd:02X} from {}", guest_stack(c));
             }
@@ -236,6 +231,9 @@ impl Si {
     pub fn snap(&mut self, s: &mut snap::Snap) {
         s.section("si");
         snap::fields!(s, self; outbuf, inbuf, poll, comcsr, sr, exilk, buf, busy, pending_reply);
+        if s.version >= 4 {
+            s.field(&mut self.gba_mask);
+        }
         for ch in 0..4 {
             let mut has = self.gba[ch].is_some();
             s.field(&mut has);

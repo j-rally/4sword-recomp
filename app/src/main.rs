@@ -59,13 +59,13 @@ fn main() {
                 }
                 println!("controller found: {}", inp.has_pad());
                 for k in 0..3 {
-                    inp.set_rumble(true);
+                    inp.set_rumble(0, true);
                     println!("rumble on ({}), supported: {}", k + 1, inp.rumble_active());
                     for _ in 0..20 {
                         inp.poll();
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
-                    inp.set_rumble(false);
+                    inp.set_rumble(0, false);
                     std::thread::sleep(std::time::Duration::from_millis(500));
                 }
                 return;
@@ -287,7 +287,7 @@ fn main() {
             }
             // "gba <mask>": research - which ports answer as a Game Boy Advance.
             if let Some(m) = head.strip_prefix("gba ") {
-                hw::si::FAKE_GBA.store(m.trim().parse().unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+                sys.hw().si.gba_mask = m.trim().parse().unwrap_or(0);
                 let _ = std::fs::write("dumps/done.txt", n.to_string());
                 continue;
             }
