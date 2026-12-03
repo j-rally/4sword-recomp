@@ -9,6 +9,8 @@ pub struct MemCard {
     pub data: Vec<u8>,
     path: PathBuf,
     dirty: bool,
+    /// Never write the file (an online guest plays the host's card).
+    pub read_only: bool,
     cmd: Vec<u8>,
     status: u8,
     /// Raised when an erase/program completes; the EXI channel turns it into EXIINT.
@@ -87,11 +89,11 @@ impl MemCard {
             // New (or never written) card: cards ship formatted, so format it for this console.
             _ => (formatted(), true),
         };
-        MemCard { data, path, dirty, cmd: Vec::new(), status: ST_READY | ST_UNLOCKED, irq: false, int_enable: false, read_pos: None }
+        MemCard { data, path, dirty, read_only: false, cmd: Vec::new(), status: ST_READY | ST_UNLOCKED, irq: false, int_enable: false, read_pos: None }
     }
 
     pub fn flush(&mut self) {
-        if self.dirty {
+        if self.dirty && !self.read_only {
             if let Some(p) = self.path.parent() {
                 let _ = std::fs::create_dir_all(p);
             }

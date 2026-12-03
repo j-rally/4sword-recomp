@@ -107,8 +107,11 @@ struct Sim {
 
 impl Sim {
     fn new(seed: u64, latency: u64, jitter: u64, loss: f64) -> Sim {
+        Sim::new_at(seed, latency, jitter, loss, 1000)
+    }
+    fn new_at(seed: u64, latency: u64, jitter: u64, loss: f64, start: Frame) -> Sim {
         let net = world(seed, latency, jitter, loss);
-        let host = Peer { s: Session::host(Box::new(Endpoint { id: 0, net: net.clone() }), cfg("Host", 1, 7), 1000), toy: Toy { frame: 1000, ..Toy::default() }, events: Vec::new(), next_at: 0, seed: 1 };
+        let host = Peer { s: Session::host(Box::new(Endpoint { id: 0, net: net.clone() }), cfg("Host", 1, 7), start), toy: Toy { frame: start, ..Toy::default() }, events: Vec::new(), next_at: 0, seed: 1 };
         Sim { net, peers: vec![host] }
     }
     fn join(&mut self, name: &str, local: u8, fp: u64) -> usize {
@@ -269,4 +272,12 @@ fn many_seeds_rough_networks() {
         }
         assert!(!sim.peers[0].events.iter().any(|e| matches!(e, SessionEvent::Desync { .. })), "seed {seed}: false desync");
     }
+}
+
+#[test]
+fn a_session_can_start_at_frame_zero() {
+    let mut sim = Sim::new_at(4, 20, 5, 0.02, 0);
+    sim.join("Red", 1, 7);
+    sim.run(3_000);
+    assert!(sim.agree(0, 1, 0) > 100, "client ran {} frames", sim.peers[1].toy.log.len());
 }

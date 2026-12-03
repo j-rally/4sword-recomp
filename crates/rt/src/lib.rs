@@ -19,6 +19,8 @@ pub struct System {
     /// Identifies the game build: a hash of the boot image and the recompiled entry table.
     /// Save states and netplay peers must match it.
     pub fingerprint: u64,
+    /// The fingerprint version-3 states carry.
+    legacy_fingerprint: u64,
 }
 
 /// Save-state format version: bump when any snapped struct changes.
@@ -152,11 +154,23 @@ impl System {
         if std::env::var_os("FSA_LOG_IDLE").is_some() {
             eprintln!("[rt] {n_idle} idle loops");
         }
-        let mut fp = fnv(0xCBF2_9CE4_8422_2325, &c.ram[..cpu::RAM_SIZE]);
+        // The boot time base (0x800030D8) differs per run: leave it out, so states and online
+        // peers match between runs of the same build.
+        let mut fp = fnv(0xCBF2_9CE4_8422_2325, &c.ram[..0x30D8]);
+        fp = fnv(fp, &c.ram[0x30E0..cpu::RAM_SIZE]);
+        // States made before that (v3) hashed the time base of the fixed test clock too.
+        let fixed_tb = (1_700_000_000u64 - 946_684_800) * (cpu::CPU_HZ / cpu::CYCLES_PER_TB);
+        let mut legacy = fnv(0xCBF2_9CE4_8422_2325, &c.ram[..0x30D8]);
+        legacy = fnv(legacy, &fixed_tb.to_be_bytes());
+        legacy = fnv(legacy, &c.ram[0x30E0..cpu::RAM_SIZE]);
         for &(a, _) in entries {
             fp = fnv(fp, &a.to_le_bytes());
         }
+        for &(a, _) in entries {
+            legacy = fnv(legacy, &a.to_le_bytes());
+        }
         Ok(System {
+            legacy_fingerprint: legacy,
             fingerprint: fp,
             cpu: c,
             table,
@@ -317,7 +331,7 @@ impl System {
             return Err(format!("save state version {ver}, this build reads version {STATE_VERSION}"));
         }
         let fp = u64::from_le_bytes(data[12..20].try_into().unwrap());
-        if fp != self.fingerprint {
+        if fp != self.fingerprint && !(ver == 3 && fp == self.legacy_fingerprint) {
             return Err("save state is from a different game build".into());
         }
         let backup = self.save_state();

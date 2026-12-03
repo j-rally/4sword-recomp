@@ -106,9 +106,10 @@ struct Peer {
     slots: Vec<u8>,
     welcomed: bool,
     needs_state: bool,
-    /// Last record the peer has (contiguous).
-    acked: Frame,
-    sent_upto: Frame,
+    /// The first record the peer lacks.
+    need: Frame,
+    /// The first record not sent to it yet.
+    sent_to: Frame,
     last_send: u64,
     rtt: u64,
     hashes: BTreeMap<Frame, u64>,
@@ -135,7 +136,8 @@ enum Role {
         records: BTreeMap<Frame, Record>,
         /// My pads not yet acknowledged by the host.
         mine: BTreeMap<Frame, Vec<Pad>>,
-        host_ack: Frame,
+        /// The first of my frames whose pads the host lacks.
+        host_need: Frame,
         last_send: u64,
         dirty: bool,
         rtt: u64,
@@ -219,7 +221,7 @@ impl Session {
                 ended: false,
                 records: BTreeMap::new(),
                 mine: BTreeMap::new(),
-                host_ack: 0,
+                host_need: 0,
                 last_send: 0,
                 dirty: false,
                 rtt: 100,
@@ -341,7 +343,7 @@ impl Session {
     fn on_connect(&mut self, p: PeerId) {
         match &mut self.role {
             Role::Host { peers, .. } => {
-                peers.insert(p, Peer { name: String::new(), slots: Vec::new(), welcomed: false, needs_state: false, acked: 0, sent_upto: 0, last_send: 0, rtt: 100, hashes: BTreeMap::new() });
+                peers.insert(p, Peer { name: String::new(), slots: Vec::new(), welcomed: false, needs_state: false, need: 0, sent_to: 0, last_send: 0, rtt: 100, hashes: BTreeMap::new() });
             }
             Role::Client { host, .. } => {
                 *host = Some(p);
@@ -471,7 +473,7 @@ impl Session {
                 if !peer.welcomed {
                     return;
                 }
-                peer.acked = peer.acked.max(ack);
+                peer.need = peer.need.max(ack);
                 for (i, f) in pads.iter().enumerate() {
                     let fr = first + i as Frame;
                     for (k, &s) in peer.slots.iter().enumerate() {
@@ -508,7 +510,7 @@ impl Session {
     }
 
     fn client_msg(&mut self, m: Msg) {
-        let Role::Client { running, ended, records, mine, host_ack, roster, dirty, .. } = &mut self.role else { return };
+        let Role::Client { running, ended, records, mine, host_need, roster, dirty, .. } = &mut self.role else { return };
         match m {
             Msg::Welcome { slots, start } => {
                 self.slots = slots;
@@ -519,7 +521,6 @@ impl Session {
                 self.frame = frame;
                 records.retain(|&f, _| f >= frame);
                 *running = true;
-                *host_ack = (*host_ack).max(frame.saturating_sub(1));
                 self.events.push(SessionEvent::LoadState { frame, data });
             }
             Msg::Reject { reason } => {
@@ -527,8 +528,8 @@ impl Session {
                 self.events.push(SessionEvent::Rejected(reason));
             }
             Msg::Records { ack, first, recs } => {
-                *host_ack = (*host_ack).max(ack);
-                mine.retain(|&f, _| f > ack);
+                *host_need = (*host_need).max(ack);
+                mine.retain(|&f, _| f >= ack);
                 for (i, r) in recs.into_iter().enumerate() {
                     let f = first + i as Frame;
                     if f >= self.frame {
@@ -554,8 +555,8 @@ impl Session {
         for (&p, peer) in peers.iter_mut() {
             if peer.needs_state {
                 peer.needs_state = false;
-                peer.acked = frame.saturating_sub(1);
-                peer.sent_upto = peer.acked;
+                peer.need = frame;
+                peer.sent_to = frame;
                 peer.hashes.clear();
                 let start = peer.slots.first().map(|&s| slot_start[s as usize]).unwrap_or(frame);
                 to.push((p, !peer.welcomed, peer.slots.clone(), start));
@@ -685,14 +686,13 @@ impl Session {
                     if !peer.welcomed || peer.needs_state {
                         continue;
                     }
-                    let latest = self.frame.saturating_sub(1);
-                    let fresh = peer.sent_upto < latest;
-                    if !(fresh || (peer.acked < latest && now >= peer.last_send + RESEND_MS) || now >= peer.last_send + 100) {
+                    let fresh = peer.sent_to < self.frame;
+                    if !(fresh || (peer.need < self.frame && now >= peer.last_send + RESEND_MS) || now >= peer.last_send + 100) {
                         continue;
                     }
-                    let first = peer.acked + 1;
+                    let first = peer.need;
                     let recs: Vec<Record> = records.range(first..).take(MAX_PER_PACKET).map(|(_, r)| r.clone()).collect();
-                    // The last frame up to which the host has all this peer's pads.
+                    // The first frame for which the host lacks some of this peer's pads.
                     let mut ack = Frame::MAX;
                     for &s in &peer.slots {
                         let s = s as usize;
@@ -700,29 +700,30 @@ impl Session {
                         while inputs[s].contains_key(&f) {
                             f += 1;
                         }
-                        ack = ack.min(f - 1);
+                        ack = ack.min(f);
                     }
                     if ack == Frame::MAX {
-                        ack = self.frame.saturating_sub(1);
+                        ack = self.frame;
                     }
-                    peer.sent_upto = peer.sent_upto.max(first + recs.len() as Frame - 1).max(peer.acked);
+                    peer.sent_to = peer.sent_to.max(first + recs.len() as Frame);
                     peer.last_send = now;
                     out.push((p, Msg::Records { ack, first, recs }));
                 }
                 // Forget records every peer has.
-                let low = peers.values().filter(|p| p.welcomed).map(|p| p.acked + 1).min().unwrap_or(self.frame);
+                let low = peers.values().filter(|p| p.welcomed).map(|p| p.need).min().unwrap_or(self.frame);
                 records.retain(|&f, _| f >= low.min(self.frame));
             }
-            Role::Client { host: Some(h), running: true, ended: false, records, mine, host_ack, last_send, dirty, .. } => {
+            Role::Client { host: Some(h), running: true, ended: false, records, mine, host_need, last_send, dirty, .. } => {
                 let due = *dirty || now >= *last_send + if mine.is_empty() { 100 } else { RESEND_MS };
                 if !due {
                     return;
                 }
-                let mut ack = self.frame.saturating_sub(1);
-                while records.contains_key(&(ack + 1)) {
+                // The first record I lack.
+                let mut ack = self.frame;
+                while records.contains_key(&ack) {
                     ack += 1;
                 }
-                let first = mine.keys().next().copied().unwrap_or(*host_ack + 1);
+                let first = mine.keys().next().copied().unwrap_or(*host_need);
                 let pads: Vec<Vec<Pad>> = mine.range(first..).take(MAX_PER_PACKET).map(|(_, v)| v.clone()).collect();
                 *dirty = false;
                 *last_send = now;

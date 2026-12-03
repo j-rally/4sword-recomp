@@ -4,6 +4,8 @@ mod audio;
 mod hprof;
 mod config;
 mod input;
+mod net;
+mod ui;
 mod window;
 
 use std::path::PathBuf;
@@ -21,6 +23,9 @@ fn main() {
     let mut dump_from: u32 = 0;
     let mut save_at: Vec<(u32, PathBuf)> = Vec::new();
     let mut load_from: Option<PathBuf> = None;
+    // Headless netplay (tests): --host, or --join CODE.
+    let mut net_host = false;
+    let mut net_join: Option<String> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--headless" => headless_fields = Some(args.next().and_then(|v| v.parse().ok()).unwrap_or(600)),
@@ -78,6 +83,8 @@ fn main() {
                 std::fs::write(o, raw).expect("write");
                 return;
             }
+            "--host" => net_host = true,
+            "--join" => net_join = args.next(),
             "--disc" => disc_path = args.next().map(PathBuf::from),
             other => disc_path = Some(PathBuf::from(other)),
         }
@@ -107,7 +114,7 @@ fn main() {
             }
         }
         let cfg = config::Config::load(&base.join("config.toml"));
-        window::run(sys, cfg);
+        window::run(sys, cfg, base.clone());
         return;
     }
     let scale: u32 = std::env::var("FSA_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(4);
@@ -171,6 +178,10 @@ fn main() {
         start = read_state_file(&mut sys, &data).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
         apply_pokes(&mut sys);
         eprintln!("loaded state at field {start}");
+    }
+    if net_host || net_join.is_some() {
+        headless_net(&mut sys, &renderer, net_join, start, fields, hash_every, &script, &base);
+        return;
     }
     for n in start..fields {
         if let Some((_, path)) = save_at.iter().find(|(f, _)| *f == n) {
@@ -523,6 +534,66 @@ fn dump_state(sys: &mut rt::System) {
         eprintln!("  {lr:08X}");
         sp = next;
     }
+}
+
+/// Headless online play (tests): run `fields` frames as host or guest, printing machine hashes.
+/// FSA_NET_WAIT=N: the host waits for N players before starting. FSA_NET_NAME names this PC.
+#[allow(clippy::too_many_arguments)]
+fn headless_net(sys: &mut rt::System, renderer: &std::rc::Rc<std::cell::RefCell<gfx::Renderer>>, join: Option<String>, start: u32, fields: u32, hash_every: u64, script: &InputScript, base: &std::path::Path) {
+    let name = std::env::var("FSA_NET_NAME").unwrap_or_else(|_| if join.is_some() { "Guest".into() } else { "Host".into() });
+    let local: u8 = std::env::var("FSA_NET_LOCAL").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let mut n = match &join {
+        None => net::Net::host(sys, &name, local, net::host_key(base), start),
+        Some(code) => net::Net::join(sys, &name, local, code).expect("join"),
+    };
+    let wait: usize = std::env::var("FSA_NET_WAIT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let t0 = std::time::Instant::now();
+    let mut announced = false;
+    loop {
+        if !announced {
+            if let Some(c) = n.code.lock().unwrap().clone() {
+                eprintln!("invite code: {c}");
+                let _ = std::fs::write("dumps/netcode.txt", &c);
+                announced = true;
+            }
+        }
+        if join.is_none() && n.session.roster().len() < wait {
+            n.session.update(t0.elapsed().as_millis() as u64);
+            for e in n.session.take_events() {
+                if let netplay::SessionEvent::SaveState { .. } = e {
+                    let d = sys.save_state_compressed();
+                    n.session.provide_state(d);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            continue;
+        }
+        let f = n.session.frame();
+        if f >= fields {
+            break;
+        }
+        let mut pads = [hw::PadState::default(); 4];
+        script.apply(f as u64, &mut pads);
+        let Some(rec) = n.step(sys, &pads) else {
+            if let Some(e) = &n.ended {
+                eprintln!("session ended: {e}");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            continue;
+        };
+        // The frame this record is for (a guest may just have loaded the host's game).
+        let f = n.session.frame() - 1;
+        if hash_every > 0 && f as u64 % hash_every == 0 {
+            println!("hash {f} {:016X}", net::machine_hash(sys));
+        }
+        net::Net::apply(sys, &rec);
+        let (xfb, w, h) = sys.run_field();
+        let ram = &sys.cpu.ram[..cpu::RAM_SIZE];
+        renderer.borrow_mut().end_field(ram, xfb, w, h);
+        sys.hw().io.audio.clear();
+    }
+    eprintln!("netplay: stopped at frame {} after {:.1} s, ping {} ms, delay {}", n.session.frame(), t0.elapsed().as_secs_f64(), n.session.ping(), n.session.delay());
 }
 
 /// Save-state file: "FSAF", the field number (u32 LE), then the compressed machine state.

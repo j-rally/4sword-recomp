@@ -3,6 +3,8 @@
 use crate::audio::AudioOut;
 use crate::config::Config;
 use crate::input::Input;
+use crate::net::Net;
+use crate::ui::{Canvas, Info, Menu, OnlineInfo};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -47,16 +49,81 @@ pub struct App {
     shot_threads: Vec<std::thread::JoinHandle<()>>,
     /// FSA_STATS: seconds spent running the game, in end_field, acquiring and presenting; worst field.
     prof: [f64; 5],
+    menu: Menu,
+    canvas: Canvas,
+    /// The online game, if any.
+    net: Option<Net>,
+    /// A message on the online screen and when it goes away.
+    note: Option<(String, u32, Instant)>,
+    /// The invite code was put on the clipboard.
+    code_copied: bool,
+    /// Since when the game has been waiting for the network (for the "Waiting for..." banner).
+    stalled_since: Option<Instant>,
+    /// The menu was shown for the end of the online session.
+    end_shown: bool,
+    started: Instant,
+    quit: bool,
+    /// The ports (players) this PC's controllers play, in controller order.
+    my_ports: Vec<u8>,
+    /// FSA_NAV="60:menu,70:down,80:accept": menu presses by frame drawn (UI tests).
+    nav_script: Vec<(u64, crate::input::Nav)>,
+    draws: u64,
+    ui_shot: u64,
+    /// Where config.toml and the netplay key live.
+    base: std::path::PathBuf,
+}
+
+/// A controller with nothing pressed (sticks centred).
+fn idle_pad(connected: bool) -> hw::PadState {
+    hw::PadState { connected, buttons: 0, stick_x: 128, stick_y: 128, c_x: 128, c_y: 128, trig_l: 0, trig_r: 0 }
+}
+
+/// GBAs for offline play: one player uses a controller, several use one GBA each.
+fn gba_mask(players: usize) -> u8 {
+    if players < 2 { 0 } else { ((1u32 << players) - 1) as u8 }
+}
+
+fn clipboard_get() -> Option<String> {
+    arboard::Clipboard::new().ok()?.get_text().ok()
+}
+fn clipboard_set(s: &str) -> bool {
+    arboard::Clipboard::new().and_then(|mut c| c.set_text(s.to_string())).is_ok()
+}
+
+/// The player's name for online games.
+fn player_name(cfg: &Config) -> String {
+    let n = cfg.get("online.name").trim().to_string();
+    let n = if n.is_empty() { std::env::var("USERNAME").unwrap_or_default() } else { n };
+    let n: String = n.chars().filter(|c| !c.is_control()).take(16).collect();
+    if n.trim().is_empty() { "Player".into() } else { n }
 }
 
 impl App {
-    pub fn new(sys: rt::System, cfg: Config) -> App {
+    pub fn new(mut sys: rt::System, cfg: Config, base: std::path::PathBuf) -> App {
         let audio = AudioOut::new(cfg.f32("audio.volume", 1.0).clamp(0.0, 2.0));
         let input = Input::new(&cfg);
         if !input.has_pad() {
             eprintln!("no controller found yet - plug one in or use the keyboard (arrows, X/Z/C/V, Enter)");
         }
+        // Several players on this PC: they play with GBAs (unless a test chose the ports).
+        if std::env::var_os("FSA_FAKE_GBA").is_none() {
+            sys.hw().si.gba_mask = gba_mask(input.local_players);
+        }
         App {
+            menu: Menu::new(),
+            canvas: Canvas::new(1, 1),
+            net: None,
+            note: None,
+            code_copied: false,
+            stalled_since: None,
+            end_shown: false,
+            started: Instant::now(),
+            quit: false,
+            my_ports: (0..4).collect(),
+            nav_script: std::env::var("FSA_NAV").map(|v| parse_nav(&v)).unwrap_or_default(),
+            draws: 0,
+            ui_shot: std::env::var("FSA_UI_SHOT").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            base,
             sys,
             cfg,
             renderer: None,
@@ -171,47 +238,75 @@ impl App {
         // 60 ms) instead of permanently slowing the game; after a long stall, start afresh.
         self.last_field = if now - self.last_field > period * 10 { now } else { (self.last_field + min).max(now - period * 4) };
 
-        // Input -> pad 1
         let local = self.input.poll();
-        self.sys.hw().pads = local;
-        // A test script drives the pads until its last entry; the real controller takes over after.
-        if self.script.last().map(|f| self.fields <= f).unwrap_or(false) {
-            self.script.apply(self.fields, &mut self.sys.hw().pads);
-        }
-
-        // Run one field of the game.
-        let t_run = Instant::now();
-        let (xfb, w, h) = self.sys.run_field();
-        self.prof[0] += t_run.elapsed().as_secs_f64();
-        self.fields += 1;
-        {
-            let hw = self.sys.hw();
-            let rate = hw.io.audio_rate;
-            let samples = std::mem::take(&mut hw.io.audio);
-            self.audio.push(&samples, rate);
-            let rumble = hw.si.rumble();
-            for k in 0..4 {
-                self.input.set_rumble(k, rumble[k]);
+        self.draws += 1;
+        while let Some(&(f, n)) = self.nav_script.first() {
+            if f > self.draws {
+                break;
             }
+            self.input.push_nav(n);
+            self.nav_script.remove(0);
+        }
+        let navs = self.input.take_nav();
+        let info = self.info();
+        for a in self.menu.handle(&navs, &info) {
+            self.act(a);
+        }
+        // While the menu is open the game gets no buttons (offline it pauses).
+        let local = if self.menu.open { std::array::from_fn(|k| idle_pad(k < self.input.local_players)) } else { local };
+
+        let t_run = Instant::now();
+        let mut ran = 0;
+        if let Some(mut n) = self.net.take() {
+            self.my_ports = if n.session.running() { n.session.slots().to_vec() } else { (0..4).collect() };
+            // Run the frames that are ready; a guest that fell behind catches up a little faster.
+            loop {
+                let Some(rec) = n.step(&mut self.sys, &local) else { break };
+                Net::apply(&mut self.sys, &rec);
+                self.run_field();
+                ran += 1;
+                if ran >= 3 || n.session.ready_ahead() <= 2 {
+                    break;
+                }
+            }
+            if std::mem::take(&mut n.loaded) {
+                self.menu.close();
+            }
+            if n.ended.is_some() && !self.end_shown {
+                self.end_shown = true;
+                self.menu.show_online();
+            }
+            if !self.code_copied {
+                if let Some(c) = n.code.lock().unwrap().clone() {
+                    self.code_copied = true;
+                    if clipboard_set(&c) {
+                        self.note = Some(("The invite code is on your clipboard: paste it to your friends.".into(), crate::ui::GREEN, Instant::now() + Duration::from_secs(60)));
+                    }
+                }
+            }
+            self.net = Some(n);
+        } else if !self.menu.open {
+            let scripted = self.script.last().map(|f| self.fields <= f).unwrap_or(false);
+            let pads = &mut self.sys.hw().pads;
+            for k in 0..4 {
+                pads[k] = if k < self.input.local_players { local[k] } else { idle_pad(false) };
+            }
+            // A test script drives the pads until its last entry; the real controller takes over after.
+            if scripted {
+                self.script.apply(self.fields, &mut self.sys.hw().pads);
+            }
+            self.my_ports = (0..4).collect();
+            self.run_field();
+            ran = 1;
+        }
+        self.prof[0] += t_run.elapsed().as_secs_f64();
+        if ran == 0 && self.net.as_ref().map(|n| n.session.running() && n.ended.is_none()).unwrap_or(false) {
+            self.stalled_since.get_or_insert_with(Instant::now);
+        } else if ran > 0 {
+            self.stalled_since = None;
         }
         let Some(r) = self.renderer.clone() else { return };
         let t_end = Instant::now();
-        {
-            let ram = &self.sys.cpu.ram[..cpu::RAM_SIZE];
-            if let Some(s) = r.borrow_mut().end_field(ram, xfb, w, h) {
-                self.shown = Some(s);
-            }
-        }
-        if self.shot_every > 0 && self.fields % self.shot_every == 0 {
-            if let Some((id, _, _)) = self.shown {
-                if let Some((tw, th, px)) = r.borrow_mut().read_rgba(id) {
-                    let path = format!("dumps/win_{:05}.png", self.fields);
-                    self.shot_threads.retain(|t| !t.is_finished());
-                    self.shot_threads.push(std::thread::spawn(move || crate::write_png(&path, tw, th, &px)));
-                }
-            }
-        }
-
         self.prof[1] += t_end.elapsed().as_secs_f64();
         // Present
         let t_acq = Instant::now();
@@ -233,8 +328,13 @@ impl App {
         let mut enc = device.create_command_encoder(&Default::default());
         if let Some((id, vw, vh)) = self.shown {
             gx.blit(&mut enc, id, vw, vh, &view, g.config.format, g.config.width, g.config.height);
+            // This PC's players' GBA screens.
+            let mine: Vec<u8> = match &self.net {
+                Some(n) if n.session.running() => n.session.slots().to_vec(),
+                _ => (0..4).collect(),
+            };
             let hw = self.sys.hw();
-            let list: Vec<(usize, &[u32])> = hw.si.gba.iter().enumerate().filter_map(|(p, l)| l.as_ref()?.emu.as_ref().map(|e| (p, &e.frame[..]))).collect();
+            let list: Vec<(usize, &[u32])> = hw.si.gba.iter().enumerate().filter(|(p, _)| mine.contains(&(*p as u8))).filter_map(|(p, l)| l.as_ref()?.emu.as_ref().map(|e| (p, &e.frame[..]))).collect();
             gx.panels(&mut enc, vw, &view, g.config.format, g.config.width, g.config.height, &list);
         } else {
             drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -250,6 +350,38 @@ impl App {
                 occlusion_query_set: None,
                 multiview_mask: None,
             }));
+        }
+        // Menu and messages on top.
+        let (tw, th) = (g.config.width, g.config.height);
+        let scale = (th / 360).max(1);
+        let (cw, ch) = (tw / scale, th / scale);
+        if (self.canvas.w, self.canvas.h) != (cw, ch) {
+            self.canvas = Canvas::new(cw, ch);
+        }
+        self.canvas.clear();
+        let info = {
+            let n = &self.net;
+            let note = &self.note;
+            let mut i = Info { local_players: self.input.local_players, controllers: self.input.slot_names(), ..Default::default() };
+            i.online = n.as_ref().map(online_info);
+            i.note = note.as_ref().filter(|x| x.2 > Instant::now()).map(|x| (x.0.clone(), x.1));
+            i.volume = self.audio.volume();
+            i.fullscreen = g.window.fullscreen().is_some();
+            i
+        };
+        let mut drew = self.menu.open;
+        self.menu.draw(&mut self.canvas, &info);
+        if !self.menu.open {
+            drew |= draw_hud(&mut self.canvas, self.net.as_mut(), self.stalled_since, self.started);
+        }
+        // FSA_UI_SHOT=N: save the overlay every N draws while it shows (UI tests).
+        if drew && self.ui_shot > 0 && self.draws % self.ui_shot == 0 {
+            let (w, h) = (self.canvas.w, self.canvas.h);
+            let px: Vec<u8> = self.canvas.px.iter().flat_map(|&c| [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]).collect();
+            crate::write_png(&format!("dumps/ui_{:05}.png", self.draws), w, h, &px);
+        }
+        if drew {
+            gx.overlay(&mut enc, &view, g.config.format, tw, th, cw, ch, &self.canvas.px);
         }
         queue.submit([enc.finish()]);
         g.window.pre_present_notify();
@@ -280,8 +412,125 @@ impl App {
         }
     }
 
+    /// Run one field of the game, then hand its sound, rumble and picture on.
+    fn run_field(&mut self) {
+        let (xfb, w, h) = self.sys.run_field();
+        self.fields += 1;
+        {
+            let hw = self.sys.hw();
+            let rate = hw.io.audio_rate;
+            let samples = std::mem::take(&mut hw.io.audio);
+            self.audio.push(&samples, rate);
+            let rumble = hw.si.rumble();
+            for (k, &port) in self.my_ports.iter().enumerate().take(4) {
+                self.input.set_rumble(k, rumble[port as usize & 3]);
+            }
+        }
+        let Some(r) = self.renderer.clone() else { return };
+        {
+            let ram = &self.sys.cpu.ram[..cpu::RAM_SIZE];
+            if let Some(s) = r.borrow_mut().end_field(ram, xfb, w, h) {
+                self.shown = Some(s);
+            }
+        }
+        if self.shot_every > 0 && self.fields % self.shot_every == 0 {
+            if let Some((id, _, _)) = self.shown {
+                if let Some((tw, th, px)) = r.borrow_mut().read_rgba(id) {
+                    let path = format!("dumps/win_{:05}.png", self.fields);
+                    self.shot_threads.retain(|t| !t.is_finished());
+                    self.shot_threads.push(std::thread::spawn(move || crate::write_png(&path, tw, th, &px)));
+                }
+            }
+        }
+    }
+
+    fn info(&mut self) -> Info {
+        Info {
+            online: self.net.as_ref().map(online_info),
+            local_players: self.input.local_players,
+            controllers: self.input.slot_names(),
+            volume: self.audio.volume(),
+            fullscreen: self.gpu.as_ref().map(|g| g.window.fullscreen().is_some()).unwrap_or(false),
+            note: self.note.as_ref().filter(|x| x.2 > Instant::now()).map(|x| (x.0.clone(), x.1)),
+        }
+    }
+
+    fn say(&mut self, text: &str, colour: u32) {
+        eprintln!("{text}");
+        self.note = Some((text.to_string(), colour, Instant::now() + Duration::from_secs(20)));
+    }
+
+    fn act(&mut self, a: crate::ui::Action) {
+        use crate::ui::Action;
+        match a {
+            Action::Host => {
+                let name = player_name(&self.cfg);
+                let key = crate::net::host_key(&self.base);
+                let local = self.input.local_players as u8;
+                self.net = Some(Net::host(&mut self.sys, &name, local, key, self.fields as u32));
+                self.code_copied = false;
+                self.end_shown = false;
+                self.note = None;
+            }
+            Action::JoinFromClipboard => {
+                let Some(code) = clipboard_get() else {
+                    self.say("Nothing on the clipboard: copy the invite code your host sent you first.", crate::ui::RED);
+                    return;
+                };
+                let name = player_name(&self.cfg);
+                let local = self.input.local_players as u8;
+                match Net::join(&mut self.sys, &name, local, &code) {
+                    Ok(n) => {
+                        self.net = Some(n);
+                        self.end_shown = false;
+                        self.note = None;
+                    }
+                    Err(e) => self.say(&e, crate::ui::RED),
+                }
+            }
+            Action::CopyCode => {
+                let code = self.net.as_ref().and_then(|n| n.code.lock().unwrap().clone());
+                match code {
+                    Some(c) if clipboard_set(&c) => self.say("Copied! Paste the code to your friends.", crate::ui::GREEN),
+                    Some(_) => self.say("Couldn't use the clipboard.", crate::ui::RED),
+                    None => self.say("No code yet: still getting online.", crate::ui::GOLD),
+                }
+            }
+            Action::Leave => {
+                if let Some(n) = self.net.take() {
+                    let guest = !n.session.is_host() && n.session.running();
+                    drop(n);
+                    if guest {
+                        self.say("You left. You're still in the host's game here: restart to play your own save file.", crate::ui::GOLD);
+                    } else {
+                        self.note = None;
+                    }
+                }
+                self.end_shown = false;
+            }
+            Action::LocalPlayers(k) => {
+                if self.net.is_some() {
+                    self.say("Leave the online game to change the players on this PC.", crate::ui::GOLD);
+                    return;
+                }
+                self.input.set_local_players(k);
+                self.cfg.set("players.local", &k.to_string());
+                if std::env::var_os("FSA_FAKE_GBA").is_none() {
+                    self.sys.hw().si.gba_mask = gba_mask(k);
+                }
+            }
+            Action::Fullscreen => self.toggle_fullscreen(),
+            Action::Volume(v) => {
+                let v = (v * 10.0).round() / 10.0;
+                self.audio.set_volume(v);
+                self.cfg.set("audio.volume", &format!("{v:.1}"));
+            }
+            Action::Quit => self.quit = true,
+        }
+    }
+
     pub fn done(&self) -> bool {
-        self.exit_at.map(|n| self.fields >= n).unwrap_or(false)
+        self.quit || self.exit_at.map(|n| self.fields >= n).unwrap_or(false)
     }
 
     fn flush_card(&mut self) {
@@ -301,6 +550,7 @@ impl ApplicationHandler for App {
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
         match ev {
             WindowEvent::CloseRequested => {
+                drop(self.net.take());
                 self.flush_card();
                 el.exit();
             }
@@ -323,12 +573,8 @@ impl ApplicationHandler for App {
                                 self.toggle_fullscreen();
                                 return;
                             }
-                            KeyCode::Escape => {
-                                if self.gpu.as_ref().map(|g| g.window.fullscreen().is_some()).unwrap_or(false) {
-                                    self.toggle_fullscreen();
-                                }
-                            }
-                            _ => {}
+                            KeyCode::KeyV if self.mods.control_key() && self.menu.open && self.net.is_none() => self.act(crate::ui::Action::JoinFromClipboard),
+                            _ => self.input.key_nav(k),
                         }
                     }
                     if down {
@@ -367,9 +613,96 @@ impl ApplicationHandler for App {
     }
 }
 
-pub fn run(sys: rt::System, cfg: Config) {
+fn parse_nav(s: &str) -> Vec<(u64, crate::input::Nav)> {
+    use crate::input::Nav;
+    let mut v: Vec<(u64, Nav)> = s
+        .split(',')
+        .filter_map(|it| {
+            let (f, k) = it.split_once(':')?;
+            let n = match k.trim() {
+                "up" => Nav::Up,
+                "down" => Nav::Down,
+                "left" => Nav::Left,
+                "right" => Nav::Right,
+                "accept" | "a" => Nav::Accept,
+                "back" | "b" => Nav::Back,
+                "menu" => Nav::Menu,
+                _ => return None,
+            };
+            Some((f.trim().parse().ok()?, n))
+        })
+        .collect();
+    v.sort_by_key(|x| x.0);
+    v
+}
+
+fn online_info(n: &Net) -> OnlineInfo {
+    let s = &n.session;
+    OnlineInfo {
+        hosting: s.is_host(),
+        code: n.code.lock().unwrap().clone(),
+        status: n.status.lock().unwrap().clone(),
+        roster: s.roster().into_iter().map(|p| (p.slot, p.name, p.online)).collect(),
+        my_slots: s.slots().to_vec(),
+        ping: s.ping(),
+        delay: s.delay(),
+        running: s.running(),
+        ended: n.ended.clone(),
+    }
+}
+
+/// Messages over the game: who joined or left, waiting for the network, the menu hint.
+/// Returns whether anything was drawn.
+fn draw_hud(c: &mut Canvas, net: Option<&mut Net>, stalled: Option<Instant>, started: Instant) -> bool {
+    use crate::ui::{DIM, GOLD, WHITE};
+    let mut drew = false;
+    let now = Instant::now();
+    let w = c.w as i32;
+    if started.elapsed() < Duration::from_secs(8) {
+        let t = "Menu: View / Back button or Esc";
+        let tw = Canvas::text_width(t, 1);
+        c.panel(w - tw - 20, 6, tw + 12, 16, 0xC0_10_14_20, 0xC0_50_60_80);
+        c.text(w - tw - 14, 10, t, 1, DIM);
+        drew = true;
+    }
+    let Some(n) = net else { return drew };
+    n.toasts.retain(|t| t.until > now);
+    let mut y = 8;
+    for t in &n.toasts {
+        let tw = Canvas::text_width(&t.text, 1);
+        c.panel(w / 2 - tw / 2 - 8, y - 4, tw + 16, 16, 0xD0_10_14_20, 0xD0_50_60_80);
+        c.text_centered(w / 2, y, &t.text, 1, WHITE);
+        y += 18;
+        drew = true;
+    }
+    if let Some(t) = stalled {
+        if t.elapsed() > Duration::from_millis(600) {
+            let who = n.session.waiting_for();
+            let msg = if !n.session.is_host() {
+                "Waiting for the host...".to_string()
+            } else if who.is_empty() {
+                "Waiting...".to_string()
+            } else {
+                format!("Waiting for {}...", who.join(", "))
+            };
+            let tw = Canvas::text_width(&msg, 2);
+            let y = c.h as i32 / 2 - 10;
+            c.panel(w / 2 - tw / 2 - 12, y - 8, tw + 24, 32, 0xE0_10_14_20, 0xFF_50_60_80);
+            c.text_centered(w / 2, y, &msg, 2, GOLD);
+            drew = true;
+        }
+    }
+    if !n.session.running() && n.ended.is_none() {
+        let msg = n.status.lock().unwrap().clone();
+        c.text(8, c.h as i32 - 14, &msg, 1, GOLD);
+        drew = true;
+    }
+    drew
+}
+
+pub fn run(sys: rt::System, cfg: Config, base: std::path::PathBuf) {
     let el = EventLoop::new().expect("event loop");
     el.set_control_flow(ControlFlow::Poll);
-    let mut app = App::new(sys, cfg);
+    let mut app = App::new(sys, cfg, base);
     el.run_app(&mut app).expect("run");
 }

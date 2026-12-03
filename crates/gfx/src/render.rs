@@ -180,6 +180,9 @@ pub struct Gfx {
     nearest: wgpu::Sampler,
     /// Textures for the players' GBA screens (240x160 each).
     panel_texs: Vec<Option<(wgpu::Texture, wgpu::TextureView)>>,
+    /// Alpha-blended full-window pipeline and texture for menus drawn on the CPU.
+    overlay_pipes: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    overlay_tex: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
     dummy: u64,
     pub stats: GfxStats,
 }
@@ -308,6 +311,7 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
   return o;
 }
 @fragment fn fs(v: V) -> @location(0) vec4<f32> { return vec4<f32>(textureSample(src, smp, v.uv).rgb, 1.0); }
+@fragment fn fs_alpha(v: V) -> @location(0) vec4<f32> { return textureSample(src, smp, v.uv); }
 "#;
 
 fn compare(f: u32) -> wgpu::CompareFunction {
@@ -485,6 +489,8 @@ impl Gfx {
             linear,
             nearest,
             panel_texs: vec![None, None, None, None],
+            overlay_pipes: HashMap::default(),
+            overlay_tex: None,
             dummy,
             stats: GfxStats::default(),
         };
@@ -1185,6 +1191,105 @@ impl Gfx {
         }
     }
 
+
+    /// Draw a picture made on the CPU (`w` x `h`, 0xAARRGGBB, straight alpha) over the whole
+    /// target, scaled up with sharp pixels. Menus and messages use it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn overlay(&mut self, enc: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, fmt: wgpu::TextureFormat, tw: u32, th: u32, w: u32, h: u32, px: &[u32]) {
+        if w == 0 || h == 0 || px.len() < (w * h) as usize {
+            return;
+        }
+        let pipe = match self.overlay_pipes.get(&fmt) {
+            Some(p) => p.clone(),
+            None => {
+                let tex_entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::FRAGMENT, ty, count: None };
+                let bgl = self.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("overlay"),
+                    entries: &[
+                        wgpu::BindGroupLayoutEntry {
+                            binding: 0,
+                            visibility: wgpu::ShaderStages::VERTEX,
+                            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                            count: None,
+                        },
+                        tex_entry(1, wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: true }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false }),
+                        tex_entry(2, wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering)),
+                    ],
+                });
+                let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
+                let p = self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("overlay"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState { module: &self.blit_shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &self.blit_shader,
+                        entry_point: Some("fs_alpha"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState { format: fmt, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                });
+                self.overlay_pipes.insert(fmt, p.clone());
+                p
+            }
+        };
+        if self.overlay_tex.as_ref().map(|t| (t.2, t.3) != (w, h)).unwrap_or(true) {
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("overlay"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            self.overlay_tex = Some((tex, view, w, h));
+        }
+        let (tex, view, _, _) = self.overlay_tex.as_ref().unwrap();
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            bytemuck::cast_slice(&px[..(w * h) as usize]),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        let rect = [0.0f32, 0.0, 1.0, 1.0];
+        let ubuf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&rect), usage: wgpu::BufferUsages::UNIFORM });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.nearest) },
+            ],
+        });
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("overlay"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipe);
+        pass.set_bind_group(0, &bg, &[]);
+        // Integer scale so pixels stay square and sharp; centred.
+        let s = (tw / w).min(th / h).max(1) as f32;
+        let (vw, vh) = (w as f32 * s, h as f32 * s);
+        pass.set_viewport(((tw as f32 - vw) / 2.0).max(0.0), ((th as f32 - vh) / 2.0).max(0.0), vw, vh, 0.0, 1.0);
+        pass.draw(0..3, 0..1);
+    }
 }
 
 impl TexCache {

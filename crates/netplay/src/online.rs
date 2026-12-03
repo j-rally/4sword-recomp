@@ -62,6 +62,11 @@ pub fn parse_invite(code: &str) -> Option<EndpointId> {
     EndpointId::from_bytes(&b).ok()
 }
 
+/// A new random secret key (for `Online::host`).
+pub fn new_key() -> [u8; 32] {
+    SecretKey::generate().to_bytes()
+}
+
 enum Cmd {
     Send(PeerId, bool, Vec<u8>),
     Drop(PeerId),

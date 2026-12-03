@@ -21,9 +21,9 @@ pub enum Msg {
     Reject { reason: String },
     /// Host -> client: the machine at the start of `frame` (compressed save state).
     State { frame: Frame, data: Vec<u8> },
-    /// Client -> host: pads of its slots for frames `first..`, and the last record it has.
+    /// Client -> host: pads of its slots for frames `first..`, and the first record it lacks.
     Inputs { ack: Frame, first: Frame, pads: Vec<Vec<Pad>> },
-    /// Host -> client: records `first..`, and the last of the client's inputs the host has.
+    /// Host -> client: records `first..`, and the first frame of the client's pads it lacks.
     Records { ack: Frame, first: Frame, recs: Vec<Record> },
     /// Client -> host: hash of the machine at the start of `frame`.
     Hash { frame: Frame, hash: u64 },

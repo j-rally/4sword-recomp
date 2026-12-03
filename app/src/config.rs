@@ -14,6 +14,12 @@ vsync = true
 [audio]
 volume = 1.0
 
+[players]
+local = 1                # players on this PC, each with their own controller (1-4)
+
+[online]
+name = ""                # your name in online games (empty: your Windows user name)
+
 [controller]
 # GameCube button = Xbox controller button.
 # Xbox names: A B X Y LB RB LT RT Back Start LS RS DPadUp DPadDown DPadLeft DPadRight
@@ -42,6 +48,7 @@ R = "E"
 
 pub struct Config {
     pub v: HashMap<String, String>,
+    path: Option<std::path::PathBuf>,
 }
 
 impl Config {
@@ -55,6 +62,7 @@ impl Config {
         };
         let mut c = Config::parse(DEFAULT);
         c.v.extend(Config::parse(&text).v);
+        c.path = Some(path.to_path_buf());
         c
     }
 
@@ -74,7 +82,51 @@ impl Config {
                 v.insert(format!("{}.{}", section, k.trim()), val);
             }
         }
-        Config { v }
+        Config { v, path: None }
+    }
+
+    /// Change a setting and write it to the file (keeping the file's comments and layout).
+    pub fn set(&mut self, k: &str, val: &str) {
+        self.v.insert(k.to_string(), val.to_string());
+        let Some(path) = &self.path else { return };
+        let Some((section, key)) = k.split_once('.') else { return };
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let quoted = if val.parse::<f64>().is_ok() || val == "true" || val == "false" { val.to_string() } else { format!("\"{val}\"") };
+        let mut out: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut done = false;
+        let mut section_end: Option<usize> = None;
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with('[') && t.ends_with(']') {
+                if cur == section && !done {
+                    section_end = Some(out.len());
+                }
+                cur = t[1..t.len() - 1].trim().to_string();
+            } else if cur == section && !done {
+                if let Some((lk, _)) = t.split_once('=') {
+                    if lk.trim() == key {
+                        let comment = line.find('#').filter(|&i| line[..i].matches('"').count() % 2 == 0).map(|i| format!("  {}", line[i..].trim())).unwrap_or_default();
+                        out.push(format!("{key} = {quoted}{comment}"));
+                        done = true;
+                        continue;
+                    }
+                }
+            }
+            out.push(line.to_string());
+        }
+        if !done {
+            match section_end {
+                Some(i) => out.insert(i, format!("{key} = {quoted}")),
+                None if cur == section => out.push(format!("{key} = {quoted}")),
+                None => {
+                    out.push(String::new());
+                    out.push(format!("[{section}]"));
+                    out.push(format!("{key} = {quoted}"));
+                }
+            }
+        }
+        let _ = std::fs::write(path, out.join("\n") + "\n");
     }
 
     pub fn get(&self, k: &str) -> &str {

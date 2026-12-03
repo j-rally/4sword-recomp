@@ -12,6 +12,7 @@ hw = { path = "../crates/hw" }
 rt = { path = "../crates/rt" }
 ppc750cl = "0.3"
 dsp = { path = "../crates/dsp" }
+netplay = { path = "../crates/netplay", features = ["online"] }
 gfx = { path = "../crates/gfx" }
 png = "0.18"
 winit = "0.30"
@@ -19,6 +20,8 @@ gilrs = { version = "0.11", default-features = false, features = ["xinput"] }
 cpal = "0.18"
 pollster = "0.4"
 wgpu = "30"
+font8x8 = "0.3.1"
+arboard = { version = "3.7", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_Threading", "Win32_System_Kernel"] }

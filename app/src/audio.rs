@@ -18,6 +18,7 @@ struct Queue {
 pub struct AudioOut {
     _stream: Option<cpal::Stream>,
     q: Arc<Mutex<Queue>>,
+    #[allow(dead_code)]
     pub out_rate: u32,
 }
 
@@ -87,6 +88,13 @@ impl AudioOut {
         while q.buf.len() > max {
             q.buf.pop_front();
         }
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.q.lock().unwrap().volume
+    }
+    pub fn set_volume(&self, v: f32) {
+        self.q.lock().unwrap().volume = v;
     }
 
     pub fn underruns(&self) -> u64 {

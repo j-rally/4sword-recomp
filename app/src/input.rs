@@ -185,12 +185,6 @@ impl Input {
         self.fill_slots();
     }
 
-    /// Swap two players' controllers (menu).
-    pub fn swap_slots(&mut self, a: usize, b: usize) {
-        self.slots.swap(a, b);
-        self.rumble.swap(a, b);
-    }
-
     /// A force-feedback effect exists for player 1's controller (rumble works).
     pub fn rumble_active(&self) -> bool {
         self.rumble[0].is_some()
@@ -198,6 +192,11 @@ impl Input {
 
     pub fn has_pad(&self) -> bool {
         self.slots[0].is_some()
+    }
+
+    /// Queue a navigation event (tests drive the menu with FSA_NAV).
+    pub fn push_nav(&mut self, n: Nav) {
+        self.nav.push(n);
     }
 
     pub fn take_nav(&mut self) -> Vec<Nav> {
