@@ -312,7 +312,7 @@ impl Menu {
             }
         }
         let code_lines = match &info.online {
-            Some(o) if self.screen == Screen::Online && o.hosting && o.ended.is_none() => o.code.as_ref().map(|c| split_code(c)).unwrap_or_default(),
+            Some(o) if self.screen == Screen::Online && o.hosting && o.ended.is_none() => o.code.as_ref().map(|c| split_code(c, ((pw - 16) / Canvas::text_width("0", 2)).max(4) as usize)).unwrap_or_default(),
             _ => Vec::new(),
         };
         let roster: Vec<(u8, String, bool)> = match &info.online {
@@ -366,11 +366,13 @@ impl Menu {
     }
 }
 
-fn split_code(c: &str) -> Vec<String> {
-    // 13 groups of 4: two lines.
+/// The invite code in as few balanced lines as fit `width` characters (groups of 4 stay whole).
+fn split_code(c: &str, width: usize) -> Vec<String> {
     let groups: Vec<&str> = c.split('-').collect();
-    let half = groups.len().div_ceil(2);
-    vec![groups[..half].join("-"), groups[half..].join("-")]
+    let per = ((width + 1) / 5).max(1);
+    let lines = groups.len().div_ceil(per);
+    let per = groups.len().div_ceil(lines);
+    groups.chunks(per).map(|g| g.join("-")).collect()
 }
 
 pub fn wrap(s: &str, width: usize) -> Vec<String> {
@@ -419,9 +421,12 @@ mod tests {
     #[test]
     fn code_splits_in_two_lines() {
         let c = "abcd-efgh-ijkm-npqr-stuv-wxyz-2345-6789-abcd-efgh-ijkm-npqr-stuv";
-        let l = split_code(c);
+        let l = split_code(c, 34);
         assert_eq!(l.len(), 2);
         assert_eq!(l.join("-"), c);
-        assert!(l.iter().all(|x| x.len() * 16 < 560));
+        let l = split_code(c, 31);
+        assert_eq!(l.len(), 3);
+        assert_eq!(l.join("-"), c);
+        assert!(l.iter().all(|x| x.len() <= 31));
     }
 }
