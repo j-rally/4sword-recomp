@@ -169,6 +169,11 @@ Playable single-player, with no known emulation bugs at the time of writing.
   - joins at the title screen and mid-adventure;
   - 4 players, one of them forced through a relay (`FSA_NET_RELAY_ONLY=1`), as between two strict
     home routers.
+- Between two computers: Windows (this repo's main machine) hosting a Linux build on a second PC,
+  with `FSA_NET_ANY_BUILD=1` so the two builds can play together.
+  - The Linux build reproduces the Windows 6,000-frame hash baseline exactly.
+  - Online through a relay: 27,500 frames from boot into Level 1, every one of 459 hashes matching.
+  - A mid-level join through a relay: 11 MB of state in about 90 s, then in step.
 - Across networks: the `netplay` GitHub Actions workflow joins a host on another network with
   `toy_peer` (the real session and transport, with a toy machine instead of the game).
   - Home PC to GitHub's servers: joined in 1.4 s, 60 ms ping, every hash matching.
