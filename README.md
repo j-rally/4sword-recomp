@@ -169,7 +169,11 @@ Playable single-player, with no known emulation bugs at the time of writing.
   - joins at the title screen and mid-adventure;
   - 4 players, one of them forced through a relay (`FSA_NET_RELAY_ONLY=1`), as between two strict
     home routers.
-- Not yet played between different houses.
+- Across networks: the `netplay` GitHub Actions workflow joins a host on another network with
+  `toy_peer` (the real session and transport, with a toy machine instead of the game).
+  - Home PC to GitHub's servers: joined in 1.4 s, 60 ms ping, every hash matching.
+  - The same through a relay: 45 ms ping, every hash matching. The 7 MB state took about a minute
+    to arrive, because the public relays are slow.
 
 ## Development tools
 

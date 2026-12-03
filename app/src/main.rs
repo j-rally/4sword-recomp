@@ -87,6 +87,19 @@ fn main() {
             // --zstd-bench RAW: size and time of each compression level for a raw state (research).
             "--zstd-bench" => {
                 let d = std::fs::read(args.next().expect("RAW")).expect("read");
+                if let Some(r) = args.next() {
+                    // With a reference state (e.g. a fresh boot) as the dictionary.
+                    let r = std::fs::read(r).expect("read ref");
+                    for lv in [3, 9, 19] {
+                        let mut c = zstd::bulk::Compressor::with_dictionary(lv, &r).unwrap();
+                        c.set_parameter(zstd::zstd_safe::CParameter::WindowLog(27)).unwrap();
+                        c.set_parameter(zstd::zstd_safe::CParameter::EnableLongDistanceMatching(true)).unwrap();
+                        let t = std::time::Instant::now();
+                        let out = c.compress(&d).unwrap();
+                        println!("level {lv} with reference: {} KB, {:.2} s", out.len() / 1024, t.elapsed().as_secs_f64());
+                    }
+                    return;
+                }
                 for lv in [1, 3, 6, 9, 12, 15, 19] {
                     let t = std::time::Instant::now();
                     let c = zstd::bulk::compress(&d, lv).unwrap();
