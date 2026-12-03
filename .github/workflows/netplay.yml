@@ -1,0 +1,43 @@
+# Netplay needs no disc image, so it's tested here: the session tests on every push, and on
+# demand a cross-network check that joins a host running elsewhere (a toy machine in place of the
+# game): run `cargo run --release -p netplay --features online --example toy_peer -- --host`
+# on your PC, then start this workflow with its invite code and compare the printed hashes.
+name: netplay
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      join_code:
+        description: "Invite code of a toy_peer host (leave empty to only run the tests)"
+        required: false
+      frames:
+        description: "Frames to run"
+        required: false
+        default: "3600"
+
+jobs:
+  test:
+    if: github.event_name != 'workflow_dispatch' || github.event.inputs.join_code == ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release -p netplay --features online
+
+  cross-network:
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.join_code != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release -p netplay --features online --example toy_peer
+      - name: Join the host
+        env:
+          CODE: ${{ github.event.inputs.join_code }}
+          FRAMES: ${{ github.event.inputs.frames }}
+        run: ./target/release/examples/toy_peer --join "$CODE" --frames "$FRAMES" --name actions
