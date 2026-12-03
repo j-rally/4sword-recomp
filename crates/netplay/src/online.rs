@@ -147,7 +147,7 @@ async fn run(key: Option<[u8; 32]>, dial: Option<EndpointId>, mut cmds: tmpsc::U
         b = b.alpns(vec![ALPN.to_vec()]);
     }
     // FSA_NET_RELAY_ONLY=1 (tests): no direct UDP at all, as between two strict home routers.
-    if std::env::var_os("FSA_NET_RELAY_ONLY").is_some() {
+    if std::env::var("FSA_NET_RELAY_ONLY").map(|v| !v.is_empty() && v != "0").unwrap_or(false) {
         b = b.clear_ip_transports();
     }
     let ep = match b.bind().await {

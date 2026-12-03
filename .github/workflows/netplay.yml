@@ -16,6 +16,10 @@ on:
         description: "Frames to run"
         required: false
         default: "3600"
+      relay_only:
+        description: "Force the connection through a relay (as between strict routers)"
+        type: boolean
+        default: false
 
 jobs:
   test:
@@ -40,4 +44,5 @@ jobs:
         env:
           CODE: ${{ github.event.inputs.join_code }}
           FRAMES: ${{ github.event.inputs.frames }}
+          FSA_NET_RELAY_ONLY: ${{ github.event.inputs.relay_only == 'true' && '1' || '' }}
         run: ./target/release/examples/toy_peer --join "$CODE" --frames "$FRAMES" --name actions
